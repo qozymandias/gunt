@@ -1,6 +1,10 @@
 use std::{path::PathBuf, process::ExitCode};
 
-use gzy::{app::App, git::Repo};
+use gzy::{
+    app::App,
+    git::Repo,
+    nvim::{Config, Server},
+};
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -13,7 +17,10 @@ fn main() -> ExitCode {
     }
     // ratatui::run restores the terminal before returning, and its panic hook restores it on a panic.
     let result = Repo::discover(&path)
-        .and_then(App::new)
+        .and_then(|repo| {
+            let server = Server::start(repo.root(), Config::from_env())?;
+            App::new(repo, server)
+        })
         .and_then(|mut app| ratatui::run(|terminal| app.run(terminal)));
     match result {
         Ok(()) => ExitCode::SUCCESS,

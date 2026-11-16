@@ -10,6 +10,8 @@ use std::{
 
 use rootcause::prelude::*;
 
+use crate::version::Version;
+
 pub mod diff;
 pub mod stage;
 pub mod status;
@@ -24,7 +26,7 @@ impl Repo {
     /// The repository containing `path`; fails with `not a git repository: <path>` outside one, or when the
     /// installed git is older than gzy supports.
     pub fn discover(path: &Path) -> rootcause::Result<Self> {
-        GitVersion::installed()?.check()?;
+        Version::check_git(&Command::new("git").arg("version").run(&[0])?)?;
         let output = Command::new("git")
             .arg("-C")
             .arg(path)
@@ -71,40 +73,13 @@ impl Repo {
     }
 }
 
-/// The installed git's major and minor version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct GitVersion(u32, u32);
+/// GIT_OPTIONAL_LOCKS, which keeps status from taking index.lock, arrived in 2.15.
+const GIT_MINIMUM: Version = Version(2, 15);
 
-impl GitVersion {
-    /// GIT_OPTIONAL_LOCKS, which keeps status from taking index.lock, arrived in 2.15.
-    const MINIMUM: Self = Self(2, 15);
-
-    fn installed() -> rootcause::Result<Self> {
-        Self::parse(&Command::new("git").arg("version").run(&[0])?)
-    }
-
-    /// Reads `git version X.Y[.Z...][ suffix]`.
-    fn parse(output: &[u8]) -> rootcause::Result<Self> {
-        let text = std::str::from_utf8(output)?.trim_end();
-        let Some(number) = text.strip_prefix("git version ") else {
-            bail!("unrecognised `git version` output: {text}");
-        };
-        let mut parts = number.split([' ', '.']);
-        let mut next = || parts.next().unwrap_or_default().parse::<u32>();
-        Ok(Self(next()?, next()?))
-    }
-
-    fn check(self) -> rootcause::Result<()> {
-        if self < Self::MINIMUM {
-            bail!(
-                "gzy needs git {}.{} or newer, found {}.{}",
-                Self::MINIMUM.0,
-                Self::MINIMUM.1,
-                self.0,
-                self.1
-            );
-        }
-        Ok(())
+impl Version {
+    /// Fails when the installed git is older than gzy supports.
+    fn check_git(output: &[u8]) -> rootcause::Result<()> {
+        Self::parse(output, "git version ")?.require("git", GIT_MINIMUM)
     }
 }
 
@@ -182,16 +157,14 @@ mod tests {
             b"git version 3.0.0\n",
         ];
 
-        let checked = supported.map(|output| GitVersion::parse(output).and_then(GitVersion::check));
+        let checked = supported.map(Version::check_git);
 
         assert!(checked.iter().all(Result::is_ok), "{checked:?}");
     }
 
     #[test]
     fn git_before_2_15_is_refused_by_name() {
-        let report = GitVersion::parse(b"git version 2.14.6\n")
-            .and_then(GitVersion::check)
-            .unwrap_err();
+        let report = Version::check_git(b"git version 2.14.6\n").unwrap_err();
 
         assert_eq!(
             report.format_current_context().to_string(),
@@ -201,6 +174,6 @@ mod tests {
 
     #[test]
     fn unrecognised_version_output_is_an_error() {
-        assert!(GitVersion::parse(b"hub version 2.14.2\n").is_err());
+        assert!(Version::check_git(b"hub version 2.14.2\n").is_err());
     }
 }

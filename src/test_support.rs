@@ -9,7 +9,11 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use crate::git::Repo;
+use crate::{
+    app::App,
+    git::Repo,
+    nvim::{Config, Server},
+};
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
@@ -70,6 +74,12 @@ impl TempRepo {
 
     pub fn repo(&self) -> Repo {
         Repo::discover(self.path()).unwrap()
+    }
+
+    /// An app on this repository, with an nvim server that loads no config.
+    pub fn app(&self) -> App {
+        let server = Server::start(self.path(), Config::Clean).unwrap();
+        App::new(self.repo(), server).unwrap()
     }
 
     pub fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {

@@ -1,22 +1,32 @@
 //! App state, the event loop and key dispatch. Rendering lives in `ui`.
 
+use std::path::PathBuf;
+
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, KeyCode, KeyEvent, KeyModifiers},
     widgets::ListState,
 };
 
-use crate::git::{
-    Repo,
-    diff::{FileDiff, Side},
-    status::{Change, Entry, Status},
+use crate::{
+    git::{
+        Repo,
+        diff::{FileDiff, Hunk, Side},
+        status::{Change, Entry, Status},
+    },
+    nvim::{Place, Server},
 };
 
 pub struct App {
-    repo: Repo,
+    pub(crate) repo: Repo,
+    pub(crate) server: Server,
     pub(crate) status: Status,
-    /// The file list that `j`/`k` move in and whose selection the diff pane shows.
+    /// The file list whose selection the diff pane shows, and that `j`/`k` move in while it has the keys.
     pub(crate) focus: Side,
+    /// Whether keys go to the file list or to the diff's hunks.
+    pub(crate) pane: Pane,
+    /// The selected hunk in `diff`, which `e` jumps to.
+    pub(crate) hunk: usize,
     pub(crate) unstaged: ListState,
     pub(crate) staged: ListState,
     /// The selected file's diff, or why it could not be shown; `None` when the focused list is empty.
@@ -27,16 +37,33 @@ pub struct App {
     pub(crate) diff_rows: usize,
     /// Shown in the status line until the next key press.
     pub(crate) message: Option<String>,
+    /// Open while asking what to do with nvim's unsaved buffers before quitting.
+    pub(crate) quit_prompt: Option<QuitPrompt>,
+}
+
+pub(crate) struct QuitPrompt {
+    /// nvim's names for the buffers with unsaved changes: absolute, or empty when unnamed.
+    pub(crate) buffers: Vec<PathBuf>,
+    /// Why the last write, or the check for unsaved buffers, failed.
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pane {
+    Files,
+    Diff,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Flow {
     Continue,
     Quit,
+    /// Hand the terminal to nvim, at the place given or wherever nvim was left.
+    Switch(Option<Place>),
 }
 
 impl App {
-    pub fn new(repo: Repo) -> rootcause::Result<Self> {
+    pub fn new(repo: Repo, server: Server) -> rootcause::Result<Self> {
         let status = repo.status()?;
         let focus = if status.unstaged.is_empty() && !status.staged.is_empty() {
             Side::Staged
@@ -45,8 +72,11 @@ impl App {
         };
         let mut app = Self {
             repo,
+            server,
             status: Status::default(),
             focus,
+            pane: Pane::Files,
+            hunk: 0,
             unstaged: ListState::default(),
             staged: ListState::default(),
             diff: None,
@@ -54,6 +84,7 @@ impl App {
             diff_height: 0,
             diff_rows: 0,
             message: None,
+            quit_prompt: None,
         };
         app.apply_status(status);
         app.load_diff();
@@ -64,30 +95,81 @@ impl App {
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> rootcause::Result<()> {
         loop {
             terminal.draw(|frame| self.render(frame))?;
-            if let Some(key) = event::read()?.as_key_press_event()
-                && self.handle(key) == Flow::Quit
-            {
-                return Ok(());
+            let Some(key) = event::read()?.as_key_press_event() else {
+                continue;
+            };
+            match self.handle(key) {
+                Flow::Continue => {}
+                Flow::Quit => return Ok(()),
+                Flow::Switch(place) => self.switch(terminal, place)?,
             }
         }
     }
 
     pub fn handle(&mut self, key: KeyEvent) -> Flow {
         self.message = None;
+        if self.quit_prompt.is_some() {
+            return self.answer_quit_prompt(key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Char('c') if ctrl => return Flow::Quit,
-            KeyCode::Char('d') if ctrl => self.scroll_diff(Scroll::Down),
-            KeyCode::Char('u') if ctrl => self.scroll_diff(Scroll::Up),
-            KeyCode::Char('q') => return Flow::Quit,
-            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
-            KeyCode::Tab | KeyCode::BackTab => self.switch_pane(),
-            KeyCode::Char('r') => self.refresh(),
-            KeyCode::Char(' ') => self.toggle_stage(),
+        match (self.pane, key.code) {
+            (_, KeyCode::Char('c')) if ctrl => return self.quit(None),
+            (_, KeyCode::Char('d')) if ctrl => self.scroll_diff(Scroll::Down),
+            (_, KeyCode::Char('u')) if ctrl => self.scroll_diff(Scroll::Up),
+            (_, KeyCode::Char('q')) => return self.quit(None),
+            (_, KeyCode::Char('e')) => return self.edit(),
+            (_, KeyCode::Tab | KeyCode::BackTab) => self.switch_pane(),
+            (_, KeyCode::Char('r')) => self.refresh(),
+            (Pane::Files, KeyCode::Char('j') | KeyCode::Down) => self.move_selection(1),
+            (Pane::Files, KeyCode::Char('k') | KeyCode::Up) => self.move_selection(-1),
+            (Pane::Files, KeyCode::Enter) => self.focus_diff(),
+            (Pane::Files, KeyCode::Char(' ')) => self.toggle_stage(),
+            (Pane::Diff, KeyCode::Char('j') | KeyCode::Down) => self.move_hunk(1),
+            (Pane::Diff, KeyCode::Char('k') | KeyCode::Up) => self.move_hunk(-1),
+            (Pane::Diff, KeyCode::Esc) => self.pane = Pane::Files,
             _ => {}
         }
         Flow::Continue
+    }
+
+    /// Stops nvim and quits when it holds no unsaved buffers. Otherwise opens (or refreshes) the quit prompt,
+    /// showing `error` from the step that led here.
+    fn quit(&mut self, error: Option<String>) -> Flow {
+        let (buffers, error) = match self.server.modified_buffers() {
+            Ok(buffers) if buffers.is_empty() && error.is_none() => {
+                self.server.quit();
+                return Flow::Quit;
+            }
+            Ok(buffers) => (buffers, error),
+            Err(report) => (
+                Vec::new(),
+                Some(report.format_current_context().to_string()),
+            ),
+        };
+        self.quit_prompt = Some(QuitPrompt { buffers, error });
+        Flow::Continue
+    }
+
+    fn answer_quit_prompt(&mut self, key: KeyEvent) -> Flow {
+        match key.code {
+            KeyCode::Char('w') => {
+                let error = self.server.write_all().err();
+                self.quit(error.map(|report| report.format_current_context().to_string()))
+            }
+            KeyCode::Char('d') => {
+                self.server.quit();
+                Flow::Quit
+            }
+            KeyCode::Char('r') => {
+                self.quit_prompt = None;
+                Flow::Switch(None)
+            }
+            KeyCode::Esc => {
+                self.quit_prompt = None;
+                Flow::Continue
+            }
+            _ => Flow::Continue,
+        }
     }
 
     pub(crate) fn entries(&self, side: Side) -> &[Entry] {
@@ -127,6 +209,7 @@ impl App {
         if next != current {
             state.select(Some(next));
             self.diff_scroll = 0;
+            self.hunk = 0;
             self.load_diff();
         }
     }
@@ -137,7 +220,29 @@ impl App {
             Side::Staged => Side::Unstaged,
         };
         self.diff_scroll = 0;
+        self.hunk = 0;
         self.load_diff();
+    }
+
+    /// The selected file's hunks; none while its diff is missing or failed.
+    pub(crate) fn hunks(&self) -> &[Hunk] {
+        match &self.diff {
+            Some(Ok(diff)) => diff.hunks(),
+            _ => &[],
+        }
+    }
+
+    fn focus_diff(&mut self) {
+        if !self.hunks().is_empty() {
+            self.pane = Pane::Diff;
+            self.scroll_to_hunk();
+        }
+    }
+
+    fn move_hunk(&mut self, delta: isize) {
+        let last = self.hunks().len().saturating_sub(1);
+        self.hunk = self.hunk.saturating_add_signed(delta).min(last);
+        self.scroll_to_hunk();
     }
 
     fn scroll_diff(&mut self, scroll: Scroll) {
@@ -168,13 +273,14 @@ impl App {
 
     /// Re-reads status, keeping each list on the same file where it still exists. On failure the last status
     /// stays on screen and the status line says why.
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         let before = self.selected().map(|entry| entry.path.clone());
         match self.repo.status() {
             Ok(status) => {
                 self.apply_status(status);
                 if self.selected().map(|entry| &entry.path) != before.as_ref() {
                     self.diff_scroll = 0;
+                    self.hunk = 0;
                 }
                 self.load_diff();
             }
@@ -196,7 +302,9 @@ impl App {
         self.status = status;
     }
 
-    fn load_diff(&mut self) {
+    /// Loads the selected file's diff, keeping the hunk selection within it. Keys go back to the file list
+    /// when it has no hunks to select.
+    pub(crate) fn load_diff(&mut self) {
         let diff = self.selected().map(|entry| {
             let diff = match (self.focus, &entry.change) {
                 (Side::Unstaged, Change::Untracked) => self.repo.diff_untracked(&entry.path),
@@ -206,6 +314,10 @@ impl App {
             diff.map_err(|report| report.format_current_context().to_string())
         });
         self.diff = diff;
+        self.hunk = self.hunk.min(self.hunks().len().saturating_sub(1));
+        if self.hunks().is_empty() {
+            self.pane = Pane::Files;
+        }
     }
 }
 
@@ -216,7 +328,7 @@ enum Scroll {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{path::Path, time::Duration};
 
     use super::*;
     use crate::{git::diff::LineKind, test_support::TempRepo};
@@ -252,7 +364,7 @@ mod tests {
         repo.write("f.txt", "staged\n");
         repo.git(["add", "f.txt"]);
         repo.write("f.txt", "worktree\n");
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
 
         let unstaged = diff_lines(&app);
         press(&mut app, KeyCode::Tab);
@@ -273,7 +385,7 @@ mod tests {
         let repo = TempRepo::new();
         repo.write("new.txt", "a\nb\n");
 
-        let app = App::new(repo.repo()).unwrap();
+        let app = repo.app();
 
         assert_eq!(
             diff_lines(&app),
@@ -287,7 +399,7 @@ mod tests {
         repo.write("f.txt", "a\n");
         repo.git(["add", "f.txt"]);
 
-        let app = App::new(repo.repo()).unwrap();
+        let app = repo.app();
 
         assert_eq!(
             (app.focus, selected_path(&app)),
@@ -300,7 +412,7 @@ mod tests {
         let repo = TempRepo::new();
         repo.write("a", "1\n");
         repo.write("b", "1\n");
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
 
         press(&mut app, KeyCode::Char('k'));
         let top = selected_path(&app).map(Path::to_path_buf);
@@ -323,7 +435,7 @@ mod tests {
         ["a", "b", "c"]
             .into_iter()
             .for_each(|name| repo.write(name, "2\n"));
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         [KeyCode::Char('j'), KeyCode::Char('j')]
             .into_iter()
             .for_each(|code| _ = press(&mut app, code));
@@ -345,7 +457,7 @@ mod tests {
         ["a", "b"]
             .into_iter()
             .for_each(|name| repo.write(name, "2\n"));
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         press(&mut app, KeyCode::Char('j'));
         repo.write("b", "1\n");
 
@@ -365,7 +477,7 @@ mod tests {
     fn refresh_empties_the_diff_when_the_list_empties() {
         let repo = TempRepo::new();
         repo.write("a", "1\n");
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         std::fs::remove_file(repo.path().join("a")).unwrap();
 
         press(&mut app, KeyCode::Char('r'));
@@ -378,7 +490,7 @@ mod tests {
         let repo = TempRepo::new();
         repo.conflict("f.txt");
 
-        let app = App::new(repo.repo()).unwrap();
+        let app = repo.app();
 
         assert!(
             matches!(&app.diff, Some(Err(message)) if !message.is_empty()),
@@ -391,7 +503,7 @@ mod tests {
     fn failed_refresh_keeps_the_last_status_and_says_why() {
         let repo = TempRepo::new();
         repo.write("a", "1\n");
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         std::fs::remove_dir_all(repo.path().join(".git")).unwrap();
 
         press(&mut app, KeyCode::Char('r'));
@@ -409,7 +521,7 @@ mod tests {
     #[test]
     fn q_and_ctrl_c_quit() {
         let repo = TempRepo::new();
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
 
         let ctrl_c = app.handle(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
@@ -419,11 +531,122 @@ mod tests {
         );
     }
 
+    /// An app whose nvim has started and holds `path` with the unsaved contents `line`.
+    fn editing(repo: &TempRepo, path: &str, line: &str) -> App {
+        let mut app = repo.app();
+        app.server.wait_started(Duration::from_secs(10)).unwrap();
+        let edit = "local path, line = ...
+            vim.cmd.edit(vim.fn.fnameescape(path))
+            vim.api.nvim_buf_set_lines(0, 0, -1, false, { line })";
+        app.server
+            .lua(edit, vec![path.into(), line.into()])
+            .unwrap();
+        app
+    }
+
+    #[test]
+    fn quitting_with_unsaved_nvim_buffers_asks_first() {
+        let repo = TempRepo::new();
+        let mut app = editing(&repo, "f.txt", "edited");
+
+        let flow = press(&mut app, KeyCode::Char('q'));
+
+        let buffers = app
+            .quit_prompt
+            .as_ref()
+            .map(|prompt| prompt.buffers.clone());
+        assert_eq!(
+            (flow, buffers),
+            (Flow::Continue, Some(vec![repo.path().join("f.txt")]))
+        );
+        assert_eq!(app.server.modified_buffers().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn writing_all_from_the_quit_prompt_saves_then_quits() {
+        let repo = TempRepo::new();
+        let mut app = editing(&repo, "f.txt", "edited");
+        press(&mut app, KeyCode::Char('q'));
+
+        let flow = press(&mut app, KeyCode::Char('w'));
+
+        let saved = std::fs::read_to_string(repo.path().join("f.txt")).unwrap();
+        assert_eq!((flow, saved.as_str()), (Flow::Quit, "edited\n"));
+        assert_eq!(app.server.pid(), None);
+    }
+
+    #[test]
+    fn discarding_from_the_quit_prompt_quits_without_saving() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "one\n");
+        let mut app = editing(&repo, "f.txt", "edited");
+        press(&mut app, KeyCode::Char('q'));
+
+        let flow = press(&mut app, KeyCode::Char('d'));
+
+        let kept = std::fs::read_to_string(repo.path().join("f.txt")).unwrap();
+        assert_eq!((flow, kept.as_str()), (Flow::Quit, "one\n"));
+        assert_eq!(app.server.pid(), None);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_quit_prompt_open_and_says_why() {
+        let repo = TempRepo::new();
+        let mut app = editing(&repo, "missing/new.txt", "edited");
+        press(&mut app, KeyCode::Char('q'));
+
+        let flow = press(&mut app, KeyCode::Char('w'));
+
+        let Some(prompt) = &app.quit_prompt else {
+            panic!("the prompt closed")
+        };
+        assert_eq!(flow, Flow::Continue);
+        assert_eq!(prompt.buffers, vec![repo.path().join("missing/new.txt")]);
+        assert!(
+            prompt
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("E212: ")),
+            "{:?}",
+            prompt.error
+        );
+    }
+
+    #[test]
+    fn a_write_error_with_nothing_left_unsaved_is_still_shown() {
+        let repo = TempRepo::new();
+        let mut app = editing(&repo, "f.txt", "edited");
+        let hook = "vim.api.nvim_create_autocmd('BufWritePost', { callback = function() error('hook failed') end })";
+        app.server.lua(hook, Vec::new()).unwrap();
+        press(&mut app, KeyCode::Char('q'));
+
+        let flow = press(&mut app, KeyCode::Char('w'));
+
+        let error = app
+            .quit_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.error.clone());
+        assert_eq!(flow, Flow::Continue);
+        assert!(error.is_some_and(|error| error.contains("hook failed")));
+    }
+
+    #[test]
+    fn escape_closes_the_quit_prompt_and_keeps_nvim() {
+        let repo = TempRepo::new();
+        let mut app = editing(&repo, "f.txt", "edited");
+        press(&mut app, KeyCode::Char('q'));
+
+        let flow = press(&mut app, KeyCode::Esc);
+
+        assert_eq!((flow, app.quit_prompt.is_none()), (Flow::Continue, true));
+        assert_eq!(app.server.modified_buffers().unwrap().len(), 1);
+    }
+
     #[test]
     fn half_page_scroll_stays_within_the_diff() {
         let repo = TempRepo::new();
         repo.write("f.txt", "1\n2\n3\n4\n5\n");
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         (app.diff_rows, app.diff_height) = (6, 2);
 
         let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
@@ -442,7 +665,7 @@ mod tests {
         ["a", "b"]
             .into_iter()
             .for_each(|name| repo.write(name, "1\n2\n3\n"));
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         (app.diff_rows, app.diff_height) = (4, 2);
         app.handle(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
 
@@ -458,7 +681,7 @@ mod tests {
         repo.commit_all();
         repo.write("f.txt", "two\n");
         repo.write("n.txt", "new\n");
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         let listed = |app: &App| {
             [Side::Unstaged, Side::Staged].map(|side| {
                 app.entries(side)
@@ -488,7 +711,7 @@ mod tests {
     fn failed_stage_shows_git_stderr_in_the_status_line() {
         let repo = TempRepo::new();
         repo.write("f.txt", "x\n");
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         std::fs::write(repo.path().join(".git/index.lock"), "").unwrap();
 
         press(&mut app, KeyCode::Char(' '));

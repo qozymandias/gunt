@@ -301,11 +301,13 @@ impl FileDiff {
         }
     }
 
-    /// The hunk whose target contains `line`, else the nearest one; ties go to the earlier hunk.
-    pub fn hunk_at(&self, line: u32) -> Option<&Hunk> {
+    /// The index of the hunk whose target contains `line`, else of the nearest one; ties go to the earlier hunk.
+    pub fn hunk_at(&self, line: u32) -> Option<usize> {
         self.hunks()
             .iter()
-            .min_by_key(|hunk| hunk.distance_to(line))
+            .enumerate()
+            .min_by_key(|(_, hunk)| hunk.distance_to(line))
+            .map(|(index, _)| index)
     }
 }
 
@@ -1059,39 +1061,32 @@ mod tests {
         );
     }
 
+    // Indices into spread_hunks, whose targets are pinned above.
+
     #[test]
     fn hunk_at_inside_a_hunk() {
-        assert_eq!(
-            spread_hunks().hunk_at(15).map(Hunk::target),
-            Some(&(15..=15))
-        );
+        assert_eq!(spread_hunks().hunk_at(15), Some(1));
     }
 
     #[test]
     fn hunk_at_before_the_first_hunk() {
-        assert_eq!(spread_hunks().hunk_at(1).map(Hunk::target), Some(&(5..=5)));
+        assert_eq!(spread_hunks().hunk_at(1), Some(0));
     }
 
     #[test]
     fn hunk_at_tie_goes_to_the_earlier_hunk() {
-        assert_eq!(spread_hunks().hunk_at(10).map(Hunk::target), Some(&(5..=5)));
+        assert_eq!(spread_hunks().hunk_at(10), Some(0));
     }
 
     #[test]
     fn hunk_at_end_of_a_long_hunk_stays_in_it() {
         // Line 36 is 12 lines from the long hunk's start but only 8 from the next hunk.
-        assert_eq!(
-            spread_hunks().hunk_at(36).map(Hunk::target),
-            Some(&(24..=36))
-        );
+        assert_eq!(spread_hunks().hunk_at(36), Some(2));
     }
 
     #[test]
     fn hunk_at_past_the_end_finds_the_end_of_file_deletion() {
-        assert_eq!(
-            spread_hunks().hunk_at(60).map(Hunk::target),
-            Some(&(58..=58))
-        );
+        assert_eq!(spread_hunks().hunk_at(60), Some(4));
     }
 
     #[test]

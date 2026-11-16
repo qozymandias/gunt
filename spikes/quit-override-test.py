@@ -190,7 +190,10 @@ def run_case(candidate, config, setup, keys):
     with open(os.path.join(work, "probe.lua"), "w") as f:
         f.write(PROBE)
     os.mkdir(os.path.join(work, "ro"), 0o555)
-    args = ["nvim", "--headless", "--listen", sock] + (["--clean"] if config == "clean" else [])
+    os.mkdir(os.path.join(work, "swap"))
+    # Swap files go in the scratch directory, removed with it, instead of the user's swap directory.
+    args = ["nvim", "--headless", "--listen", sock, "-c", f"set directory={work}/swap//"] + (
+        ["--clean"] if config == "clean" else [])
     server = subprocess.Popen(args, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL)
     client = None
@@ -241,7 +244,7 @@ def run_case(candidate, config, setup, keys):
         errmsg = rpc(sock, "v:errmsg") if alive else None
         content = read(work, "a.txt")
         others = " ".join(f"{name}={read(work, name)}" for name in sorted(os.listdir(work))
-                          if name not in ("a.txt", "probe.lua", "nvim.sock", "ro"))
+                          if name not in ("a.txt", "probe.lua", "nvim.sock", "ro", "swap"))
         detached = exit_code == 0 and alive and uis == "0"
         return ((detached, alive, content, wins, modified, unnamed, others, a_text, layout_kept),
                 f"exit={exit_code} uis={uis} {errmsg or ''}")

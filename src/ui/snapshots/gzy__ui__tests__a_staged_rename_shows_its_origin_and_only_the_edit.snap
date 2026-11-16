@@ -13,4 +13,4 @@ expression: terminal.backend()
 "│                       ││ five                                        │"
 "│                       ││ six                                         │"
 "└───────────────────────┘└─────────────────────────────────────────────┘"
-"j/k move  tab pane  space stage  ^d/^u scroll  r refresh  q quit        "
+"j/k move  enter hunks  e edit  space stage  tab pane  ^d/^u scroll  r re"

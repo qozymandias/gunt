@@ -1,6 +1,7 @@
 //! Rendering. Widgets read `App` and record the sizes key handling needs; they never run git.
 
 mod diff_view;
+mod quit_prompt;
 mod status_view;
 
 use ratatui::{
@@ -10,9 +11,21 @@ use ratatui::{
     text::Line,
 };
 
-use crate::{app::App, git::diff::Side};
+use crate::{
+    app::{App, Pane},
+    git::diff::Side,
+};
 
-const HINTS: &str = "j/k move  tab pane  space stage  ^d/^u scroll  r refresh  q quit";
+impl Pane {
+    fn hints(self) -> &'static str {
+        match self {
+            Self::Files => {
+                "j/k move  enter hunks  e edit  space stage  tab pane  ^d/^u scroll  r refresh  q quit"
+            }
+            Self::Diff => "j/k hunk  e edit  esc files  ^d/^u scroll  r refresh  q quit",
+        }
+    }
+}
 
 impl App {
     pub(crate) fn render(&mut self, frame: &mut Frame) {
@@ -30,9 +43,10 @@ impl App {
                 let message = message.lines().collect::<Vec<_>>().join(" ");
                 Line::styled(sanitise(message.as_bytes()), Style::new().red())
             }
-            None => Line::styled(HINTS, Style::new().dark_gray()),
+            None => Line::styled(self.pane.hints(), Style::new().dark_gray()),
         };
         frame.render_widget(status, status_line);
+        self.render_quit_prompt(frame, main);
     }
 }
 
@@ -60,6 +74,8 @@ pub fn sanitise(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use ratatui::{
         Terminal,
         backend::TestBackend,
@@ -67,7 +83,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_support::TempRepo;
+    use crate::{app::QuitPrompt, test_support::TempRepo};
 
     fn draw(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -86,7 +102,7 @@ mod tests {
         repo.write("new.txt", "n\n");
         repo.write("added.txt", "a\n");
         repo.git(["add", "added.txt"]);
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
 
         insta::assert_snapshot!(draw(&mut app, 72, 12).backend());
     }
@@ -100,7 +116,7 @@ mod tests {
         repo.git(["add", "--chmod=+x", "run.sh"]);
         let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(repo.path().join("run.sh"), executable).unwrap();
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
 
         insta::assert_snapshot!(draw(&mut app, 72, 12).backend());
     }
@@ -109,7 +125,7 @@ mod tests {
     fn diff_error_and_status_line_message() {
         let repo = TempRepo::new();
         repo.conflict("f.txt");
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         std::fs::remove_dir_all(repo.path().join(".git")).unwrap();
         app.handle(KeyEvent::from(KeyCode::Char('r')));
 
@@ -120,7 +136,7 @@ mod tests {
     fn diff_scroll_is_clamped_to_the_last_page() {
         let repo = TempRepo::new();
         repo.write("f.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         app.diff_scroll = 100;
 
         let terminal = draw(&mut app, 40, 7);
@@ -131,11 +147,30 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_hunk_scrolls_its_header_to_the_top() {
+        let repo = TempRepo::new();
+        let lines = (1..=20).map(|n| format!("{n}\n")).collect::<String>();
+        repo.write("f.txt", &lines);
+        repo.commit_all();
+        repo.write(
+            "f.txt",
+            lines
+                .replace("\n2\n", "\ntwo\n")
+                .replace("17\n", "seventeen\n"),
+        );
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Enter));
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+
+        insta::assert_snapshot!(draw(&mut app, 72, 8).backend());
+    }
+
+    #[test]
     fn a_diff_longer_than_u16_rows_scrolls_to_its_end() {
         let repo = TempRepo::new();
         let lines = (1..=70_000).map(|n| format!("{n}\n")).collect::<String>();
         repo.write("long.txt", lines);
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
         app.diff_scroll = 65_535;
         draw(&mut app, 40, 7);
         (0..4000).for_each(|_| {
@@ -155,7 +190,7 @@ mod tests {
         repo.git(["mv", "old.txt", "new.txt"]);
         repo.write("new.txt", "one\ntwo\nthree\nFOUR\nfive\nsix\n");
         repo.git(["add", "new.txt"]);
-        let mut app = App::new(repo.repo()).unwrap();
+        let mut app = repo.app();
 
         let terminal = draw(&mut app, 72, 12);
 
@@ -165,6 +200,38 @@ mod tests {
             "{screen}"
         );
         insta::assert_snapshot!(terminal.backend());
+    }
+
+    #[test]
+    fn quit_prompt_names_unsaved_buffers_and_the_last_error() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        app.quit_prompt = Some(QuitPrompt {
+            buffers: vec![
+                repo.path().join("src/main.rs"),
+                PathBuf::new(),
+                PathBuf::from("/elsewhere/notes.md"),
+            ],
+            error: Some("E212: Can't open file for writing".into()),
+        });
+
+        insta::assert_snapshot!(draw(&mut app, 72, 12).backend());
+    }
+
+    #[test]
+    fn quit_prompt_keeps_the_error_and_keys_when_buffers_overflow() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        app.quit_prompt = Some(QuitPrompt {
+            buffers: (0..10)
+                .map(|n| repo.path().join(format!("file{n}.rs")))
+                .collect(),
+            error: Some("E212: Can't open file for writing".into()),
+        });
+
+        insta::assert_snapshot!(draw(&mut app, 72, 12).backend());
     }
 
     #[test]

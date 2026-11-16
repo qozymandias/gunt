@@ -12,9 +12,9 @@ use ratatui::{
 
 use super::sanitise;
 use crate::{
-    app::App,
+    app::{App, Pane},
     git::{
-        diff::{Content, DiffLine, FileDiff, LineKind, Newline},
+        diff::{Content, DiffLine, FileDiff, Hunk, LineKind, Newline},
         status::Change,
     },
 };
@@ -31,24 +31,23 @@ impl App {
                 )
             },
         );
+        let (border, selected) = match self.pane {
+            Pane::Diff => (Style::new().cyan(), Style::new().cyan().reversed()),
+            Pane::Files => (Style::new(), Style::new().cyan().bold()),
+        };
         let rows = match &self.diff {
             None => vec![],
             Some(Err(message)) => message
                 .lines()
                 .map(|line| Line::styled(sanitise(line.as_bytes()), Style::new().red()))
                 .collect(),
-            Some(Ok(diff)) => {
-                let origin = match self.selected().map(|entry| &entry.change) {
-                    Some(Change::Renamed { from }) => Some(Line::styled(
-                        format!("renamed from {}", sanitise(from.as_os_str().as_bytes())),
-                        Style::new().cyan(),
-                    )),
-                    _ => None,
-                };
-                origin.into_iter().chain(diff.rows()).collect()
-            }
+            Some(Ok(diff)) => self
+                .origin()
+                .into_iter()
+                .chain(diff.rows(self.hunk, selected))
+                .collect(),
         };
-        let block = Block::bordered().title(title);
+        let block = Block::bordered().title(title).border_style(border);
         self.diff_height = usize::from(block.inner(area).height);
         self.diff_rows = rows.len();
         // The diff may have shrunk since the last scroll, on refresh or resize.
@@ -63,10 +62,29 @@ impl App {
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(visible).block(block), area);
     }
+
+    /// Scrolls the diff so the selected hunk's header is the top row; drawing clamps it to the last page.
+    pub(crate) fn scroll_to_hunk(&mut self) {
+        if let Some(Ok(diff)) = &self.diff {
+            self.diff_scroll = usize::from(self.origin().is_some()) + diff.hunk_row(self.hunk);
+        }
+    }
+
+    /// The row above a rename's diff naming the path it came from.
+    fn origin(&self) -> Option<Line<'static>> {
+        match &self.selected()?.change {
+            Change::Renamed { from } => Some(Line::styled(
+                format!("renamed from {}", sanitise(from.as_os_str().as_bytes())),
+                Style::new().cyan(),
+            )),
+            _ => None,
+        }
+    }
 }
 
 impl FileDiff {
-    fn rows(&self) -> Vec<Line<'static>> {
+    /// The diff as rows, with hunk `selected`'s header drawn in `highlight`.
+    fn rows(&self, selected: usize, highlight: Style) -> Vec<Line<'static>> {
         let dim = Style::new().dark_gray();
         let mode = self.mode.iter().map(|mode| {
             Line::styled(
@@ -81,13 +99,34 @@ impl FileDiff {
             }
             Content::Text(hunks) => hunks
                 .iter()
-                .flat_map(|hunk| {
-                    let header = Line::styled(hunk.header(), Style::new().cyan());
+                .enumerate()
+                .flat_map(|(index, hunk)| {
+                    let style = match index == selected {
+                        true => highlight,
+                        false => Style::new().cyan(),
+                    };
+                    let header = Line::styled(hunk.header(), style);
                     iter::once(header).chain(hunk.lines().iter().flat_map(DiffLine::rows))
                 })
                 .collect(),
         };
         mode.chain(body).collect()
+    }
+
+    /// The row of hunk `index`'s header in `rows`.
+    fn hunk_row(&self, index: usize) -> usize {
+        let above = self.hunks().iter().take(index).map(Hunk::row_count);
+        usize::from(self.mode.is_some()) + above.sum::<usize>()
+    }
+}
+
+impl Hunk {
+    /// Rows `FileDiff::rows` draws for this hunk: its header, its lines and their missing-newline markers.
+    fn row_count(&self) -> usize {
+        let lines = self.lines().iter();
+        1 + lines
+            .map(|line| 1 + usize::from(line.newline == Newline::Missing))
+            .sum::<usize>()
     }
 }
 

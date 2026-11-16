@@ -39,9 +39,12 @@ unsaved changes. Disk <-> buffer mapping uses nvim's own line diff (`vim.text.di
    - Staged hunk: the target above, in index coordinates, mapped to the worktree through the current
      unstaged diff (shifted by lines added or removed above it; a line itself changed in the worktree maps
      to the start of that unstaged hunk).
-   - Deleted file: `e` is refused with `<path> is deleted - nothing to edit`.
-2. Over RPC: `:edit` the file in the server, map the disk line to a buffer line if the buffer is modified,
-   set the cursor, refresh gzy's hunk extmarks in that buffer.
+   - Deleted file (missing from the worktree): `e` is refused with `<path> is deleted - nothing to edit`.
+2. Over RPC: queue the edit for the attaching UI's `UIEnter`, scheduled out of the autocmd so filetype
+   detection still runs when plugins load on the file's `BufReadPre` (`:buffer`, so the current modified buffer is
+   not refused with E37), then set the cursor, clamped to the buffer; map the disk line to a buffer line if
+   the buffer is modified, and refresh gzy's hunk extmarks in that buffer. Running at `UIEnter` puts a swap
+   file dialog (E325) in the user's UI rather than blocking gzy's request.
 3. Restore the terminal (leave alternate screen, disable raw mode).
 4. Spawn `nvim --remote-ui --server <sock>` on the inherited TTY and await its exit.
 5. On exit: read the server's current buffer path and cursor line over RPC. If the buffer is modified, map
@@ -84,11 +87,19 @@ unsaved changes. Disk <-> buffer mapping uses nvim's own line diff (`vim.text.di
   `virt_lines` with DiffDelete. Refreshed on each `e`. Cleared from a buffer when it has no hunks.
 
 **Server lifecycle**
-- One server per gzy process: `nvim --headless --listen <runtime-dir>/gzy-<pid>.sock` with the user's
-  normal config. Stale sockets from dead gzy processes are removed on startup.
+- One server per gzy process: `nvim --embed --headless` with the user's normal config, its RPC channel on
+  the child's stdin and stdout. nvim exits when that channel closes, so gzy dying any way (panic, SIGTERM,
+  SIGKILL) takes the server with it, and nvim removes its own `v:servername` socket. gzy owns no socket.
+  The remote UI attaches through `v:servername`.
+- The server starts in the background: gzy draws at once, and the first `e` waits for nvim to finish
+  startup (`v:vim_did_enter`), showing that it is waiting. A quit does not wait (see below).
+- Every RPC request gzy blocks on has a timeout. A server that does not answer (a plugin blocked on a
+  prompt) is reported in the status line, never a hung gzy. The startup requests run in the background
+  without one, since a heavy config can hold nvim past it; waiting on startup has its own limit instead.
 - Quitting gzy first asks the server for modified buffers. If any exist, gzy lists them and offers: return
-  to nvim, write all, or discard and quit. Only then is the server stopped.
-- On panic or SIGTERM the server is killed without that check; unsaved edits are then recoverable only
+  to nvim, write all, or discard and quit. Only then is the server stopped. A server that never finished
+  starting has had no `e`, so it holds no edits and is stopped without asking.
+- On panic or a signal the server exits without that check; unsaved edits are then recoverable only
   through the user's swap files.
 - If the server dies unexpectedly, gzy restarts it on the next `e` and shows `nvim restarted - LSP cold`.
   Never a silent restart.
@@ -99,7 +110,7 @@ unsaved changes. Disk <-> buffer mapping uses nvim's own line diff (`vim.text.di
 - Rust 2024 edition, stable toolchain.
 - ratatui 0.30 with crossterm 0.29 (TUI).
 - tokio 1 (async runtime, child processes).
-- nvim-rs 0.10, tokio feature (msgpack-RPC over Unix socket).
+- nvim-rs 0.10, tokio feature (msgpack-RPC over the embedded child's stdio).
 - rootcause 0.13 (errors).
 - Tests: proptest 1, insta 1 (snapshots of rendered TUI buffers only).
 - Latency harness dev-dependencies: portable-pty, vt100 (vetted when added).
@@ -172,9 +183,9 @@ impl Hunk {
 }
 
 impl FileDiff {
-    /// The hunk whose target contains `line`, else the nearest one; ties go to the earlier hunk.
-    pub fn hunk_at(&self, line: u32) -> Option<&Hunk> {
-        self.hunks.iter().min_by_key(|hunk| hunk.distance_to(line))
+    /// The index of the hunk whose target contains `line`, else of the nearest one; ties go to the earlier hunk.
+    pub fn hunk_at(&self, line: u32) -> Option<usize> {
+        self.hunks.iter().enumerate().min_by_key(|(_, hunk)| hunk.distance_to(line)).map(|(index, _)| index)
     }
 }
 
@@ -210,7 +221,7 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
     other files.
   - `STAGE-SUBSET`: diffing the file's index blob before and after staging selection S yields exactly the
     lines in S, whatever was already staged.
-- **Integration** (`tests/`): against `nvim --clean --headless --listen`, with no user config:
+- **Integration** (`tests/`): against `nvim --clean --embed --headless`, with no user config:
   highlight spans for a Lua fixture (bundled parser), before the diff overlay, equal what nvim itself
   renders for the same snapshot buffer. The oracle is an RGB test UI attached with
   `nvim_ui_attach(w, h, { rgb = true, ext_linegrid = true })`, reading each cell's attributes from
@@ -256,7 +267,7 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
    overlay matches its rule, as defined in Testing Strategy.
 5. All laws pass at 256 cases each in CI; any shrunk failure is kept as a regression case.
 6. Quitting gzy with no modified buffers leaves no `nvim` process and no socket behind; with modified buffers
-   it prompts first. On panic or SIGTERM, no process or socket is left behind either.
+   it prompts first. On panic, SIGTERM or SIGKILL, no process or socket is left behind either.
 7. On the last return, nvim's cursor line maps to the hunk containing it, or to the nearest hunk when the
    line is outside all hunks.
 

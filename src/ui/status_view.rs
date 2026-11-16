@@ -12,7 +12,7 @@ use ratatui::{
 
 use super::sanitise;
 use crate::{
-    app::App,
+    app::{App, Pane},
     git::{
         diff::Side,
         status::{Change, Entry},
@@ -21,7 +21,7 @@ use crate::{
 
 impl App {
     pub(super) fn render_list(&mut self, frame: &mut Frame, area: Rect, side: Side) {
-        let focused = self.focus == side;
+        let focused = self.focus == side && self.pane == Pane::Files;
         let entries = self.entries(side);
         let title = format!(" {} ({}) ", side.name(), entries.len());
         let colour = match side {

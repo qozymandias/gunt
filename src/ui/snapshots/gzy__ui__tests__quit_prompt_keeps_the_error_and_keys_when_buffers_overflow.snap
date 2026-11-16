@@ -1,0 +1,16 @@
+---
+source: src/ui/mod.rs
+expression: "draw(&mut app, 72, 12).backend()"
+---
+"┌ Unstaged (1┌ Unsaved changes in nvim ───────────────────┐────────────┐"
+"│> ?  f.txt  │ file0.rs                                   │            │"
+"│            │ file1.rs                                   │            │"
+"│            │ file2.rs                                   │            │"
+"│            │ file3.rs                                   │            │"
+"└────────────│ file4.rs                                   │            │"
+"┌ Staged (0) │ ... and 5 more                             │            │"
+"│            │ E212: Can't open file for writing          │            │"
+"│            │                                            │            │"
+"│            │ w write all  d discard and quit  r return  │            │"
+"└────────────└────────────────────────────────────────────┘────────────┘"
+"j/k move  enter hunks  e edit  space stage  tab pane  ^d/^u scroll  r re"

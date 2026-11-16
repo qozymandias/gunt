@@ -8,4 +8,4 @@ expression: terminal.backend()
 "┌ Staged (0) ┐│+9                      │"
 "│            ││+10                     │"
 "└────────────┘└────────────────────────┘"
-"j/k move  tab pane  space stage  ^d/^u s"
+"j/k move  enter hunks  e edit  space sta"

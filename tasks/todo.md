@@ -170,17 +170,20 @@ destination paths. A merge conflict is refused with a message; resolving it is l
 
 ### T8: nvim server lifecycle
 
-**Description:** `Server` spawns `nvim --headless --listen <runtime-dir>/gzy-<pid>.sock`, checks version
->= 0.11, waits for `v:vim_did_enter`, loads `gzy.lua`, removes stale sockets, stops on exit, panic and
-SIGTERM, and runs the modified-buffer prompt before a normal quit.
+**Description:** `Server` checks `nvim --version` >= 0.11, spawns `nvim --embed --headless` in the
+background, loads `gzy.lua`, waits for `v:vim_did_enter` when first needed, puts a timeout on every request
+gzy blocks on, stops on exit, and runs the modified-buffer prompt before a normal quit. Closing the RPC pipe
+ends nvim, so panic and signals need no handler. Until T9, "return" in the prompt only dismisses it.
 
 **Acceptance criteria:**
-- [ ] nvim < 0.11 or missing: clear error and non-zero exit
-- [ ] No nvim process or socket left after quit, panic or SIGTERM (integration test kills gzy)
-- [ ] Quit with a modified buffer offers return / write all / discard; nothing is stopped until chosen
+- [x] nvim < 0.11 or missing: clear error and non-zero exit
+- [x] No nvim process left after quit, panic, SIGTERM or SIGKILL (integration test kills gzy)
+- [x] Quit with a modified buffer offers return / write all / discard; nothing is stopped until chosen
+- [ ] gzy draws before nvim finishes starting; a quit before then stops nvim without asking (built, not
+  tested: needs a deliberately slow nvim startup)
 
 **Verification:**
-- [ ] `cargo test --test server` (uses `nvim --clean` via an env override for the test only)
+- [x] `cargo test --test server` (uses `Config::Clean`, i.e. `nvim --clean -n`)
 
 **Dependencies:** T6
 **Files likely touched:** `src/nvim/mod.rs`, `src/nvim/gzy.lua`, `src/app.rs`, `tests/server.rs`
@@ -193,13 +196,16 @@ server, hand the terminal to `nvim --remote-ui`, map `<leader>gg` to `:detach` (
 overrode a mapping), apply T2's quit mechanism, and on return select `hunk_at` for nvim's cursor line.
 
 **Acceptance criteria:**
-- [ ] Cursor lands on the hunk target; returning selects the containing or nearest hunk
-- [ ] Deleted file: `e` refused with the spec's message
-- [ ] Server death between switches triggers the visible `nvim restarted - LSP cold` path
+- [x] Cursor lands on the hunk target; returning selects the containing or nearest hunk
+- [x] Deleted file: `e` refused with the spec's message
+- [x] Server death between switches triggers the visible `nvim restarted - LSP cold` path
 
 **Verification:**
-- [ ] `cargo test switch::` (target and selection logic)
-- [ ] Manual: stories 4 and 5 with a real config
+- [x] `cargo test switch::` (target and selection logic)
+- [x] Manual: stories 4 and 5 with a real config (tmux 3.8, nvim 0.12.4: `e` onto the second hunk, `<leader>gg`
+  and `:q` back, stale modified swap dialog shown in the UI; restart notice after SIGKILL checked with `--clean`)
+
+Hunks are selected in the diff pane: `enter` moves the keys there, `j`/`k` pick a hunk, `esc` goes back.
 
 **Dependencies:** T2, T5, T8
 **Files likely touched:** `src/switch.rs`, `src/nvim/gzy.lua`, `src/app.rs`
