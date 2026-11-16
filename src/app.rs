@@ -14,7 +14,7 @@ use crate::{
         diff::{FileDiff, Hunk, Side},
         status::{Change, Entry, Status},
     },
-    nvim::{Place, Server},
+    nvim::Server,
 };
 
 pub struct App {
@@ -58,8 +58,8 @@ pub(crate) enum Pane {
 pub enum Flow {
     Continue,
     Quit,
-    /// Hand the terminal to nvim, at the place given or wherever nvim was left.
-    Switch(Option<Place>),
+    /// Hand the terminal to nvim, opening the file given, or as nvim was left.
+    Switch(Option<PathBuf>),
 }
 
 impl App {
@@ -215,10 +215,7 @@ impl App {
     }
 
     fn switch_pane(&mut self) {
-        self.focus = match self.focus {
-            Side::Unstaged => Side::Staged,
-            Side::Staged => Side::Unstaged,
-        };
+        self.focus = self.focus.other();
         self.diff_scroll = 0;
         self.hunk = 0;
         self.load_diff();
@@ -288,6 +285,14 @@ impl App {
         }
     }
 
+    /// Adds `notice` to the status line after whatever it already shows.
+    pub(crate) fn notify(&mut self, notice: String) {
+        self.message = Some(match self.message.take() {
+            Some(message) => format!("{message}; {notice}"),
+            None => notice,
+        });
+    }
+
     /// Replaces the status. Each list keeps its selected path if it is still listed, else the same index,
     /// clamped to the new length.
     fn apply_status(&mut self, status: Status) {
@@ -306,17 +311,22 @@ impl App {
     /// when it has no hunks to select.
     pub(crate) fn load_diff(&mut self) {
         let diff = self.selected().map(|entry| {
-            let diff = match (self.focus, &entry.change) {
-                (Side::Unstaged, Change::Untracked) => self.repo.diff_untracked(&entry.path),
-                (side, Change::Renamed { from }) => self.repo.diff_rename(from, &entry.path, side),
-                (side, _) => self.repo.diff(&entry.path, side),
-            };
-            diff.map_err(|report| report.format_current_context().to_string())
+            self.diff_of(self.focus, entry)
+                .map_err(|report| report.format_current_context().to_string())
         });
         self.diff = diff;
         self.hunk = self.hunk.min(self.hunks().len().saturating_sub(1));
         if self.hunks().is_empty() {
             self.pane = Pane::Files;
+        }
+    }
+
+    /// `entry`'s diff as listed on `side`.
+    pub(crate) fn diff_of(&self, side: Side, entry: &Entry) -> rootcause::Result<FileDiff> {
+        match (side, &entry.change) {
+            (Side::Unstaged, Change::Untracked) => self.repo.diff_untracked(&entry.path),
+            (side, Change::Renamed { from }) => self.repo.diff_rename(from, &entry.path, side),
+            (side, _) => self.repo.diff(&entry.path, side),
         }
     }
 }

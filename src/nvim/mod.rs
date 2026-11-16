@@ -42,6 +42,20 @@ pub struct Place {
     pub line: u32,
 }
 
+/// Where nvim's cursor is, with its line on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    pub place: Place,
+    pub buffer: Buffer,
+}
+
+/// Whether a file's buffer matches the file on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Buffer {
+    Saved,
+    Unsaved,
+}
+
 /// What a UI needs to attach, and what gzy should tell the user about getting there.
 pub struct Attach {
     /// `v:servername`, which `nvim --remote-ui --server` connects to.
@@ -214,23 +228,13 @@ impl Server {
         if !self.started() || !self.alive() {
             return Ok(Vec::new());
         }
-        match self.lua("return require('gzy').modified_buffers()", Vec::new())? {
-            Value::Array(names) => names
-                .into_iter()
-                .map(|name| match name {
-                    Value::String(name) => Ok(PathBuf::from(OsStr::from_bytes(name.as_bytes()))),
-                    other => bail!("nvim named a buffer {other}"),
-                })
-                .collect(),
-            // An empty Lua table is ambiguous, and may come back as a map.
-            Value::Map(entries) if entries.is_empty() => Ok(Vec::new()),
-            other => bail!("nvim listed modified buffers as {other}"),
-        }
+        let names = self.lua("return require('gzy').modified_buffers()", Vec::new())?;
+        Self::paths(names)
     }
 
     /// Gets a started nvim ready for a UI: on the first call, maps `<leader>gg` to `:detach` and installs the
-    /// quit override; then arranges for the attaching UI to land on `place`.
-    pub fn prepare_attach(&mut self, place: Option<&Place>) -> rootcause::Result<Attach> {
+    /// quit override; then arranges for the attaching UI to open `path`, as `:edit` would.
+    pub fn prepare_attach(&mut self, path: Option<&Path>) -> rootcause::Result<Attach> {
         let mut notices = Vec::new();
         if !self.session.as_ref().is_some_and(|session| session.set_up) {
             let set_up = "return require('gzy').set_up(...)";
@@ -245,13 +249,10 @@ impl Server {
                 session.set_up = true;
             }
         }
-        let place = place.map_or_else(Vec::new, |place| {
-            vec![
-                Value::Binary(place.path.as_os_str().as_bytes().to_vec()),
-                place.line.into(),
-            ]
+        let path = path.map_or_else(Vec::new, |path| {
+            vec![Value::Binary(path.as_os_str().as_bytes().to_vec())]
         });
-        let name = match self.lua("return require('gzy').prepare_attach(...)", place)? {
+        let name = match self.lua("return require('gzy').prepare_attach(...)", path)? {
             Value::String(name) if !name.as_bytes().is_empty() => name,
             other => {
                 bail!("nvim has no server address for a UI to attach to (v:servername is {other})")
@@ -263,17 +264,29 @@ impl Server {
         })
     }
 
-    /// Where nvim's cursor is, when it is in a file.
-    pub fn place(&mut self) -> rootcause::Result<Option<Place>> {
+    /// Where nvim's cursor is, when it is in a file. In a buffer with unsaved changes, the line is mapped to
+    /// the file on disk.
+    pub fn place(&mut self) -> rootcause::Result<Option<Cursor>> {
         match self.lua("return require('gzy').place()", Vec::new())? {
             Value::Nil => Ok(None),
             Value::Array(fields) => match fields.as_slice() {
-                [Value::String(path), Value::Integer(line)] => Ok(line
+                [
+                    Value::String(path),
+                    Value::Integer(line),
+                    Value::Boolean(modified),
+                ] => Ok(line
                     .as_u64()
                     .and_then(|line| u32::try_from(line).ok())
-                    .map(|line| Place {
-                        path: PathBuf::from(OsStr::from_bytes(path.as_bytes())),
-                        line,
+                    .map(|line| Cursor {
+                        place: Place {
+                            path: PathBuf::from(OsStr::from_bytes(path.as_bytes())),
+                            line,
+                        },
+                        buffer: if *modified {
+                            Buffer::Unsaved
+                        } else {
+                            Buffer::Saved
+                        },
                     })),
                 _ => bail!("nvim gave its cursor as {fields:?}"),
             },
@@ -315,6 +328,22 @@ impl Server {
             Err(_) => bail!("nvim did not answer within {}s", REQUEST_TIMEOUT.as_secs()),
             Ok(Err(err)) => bail!("nvim: {err}"),
             Ok(Ok(value)) => Ok(value),
+        }
+    }
+
+    /// A Lua list of paths.
+    fn paths(list: Value) -> rootcause::Result<Vec<PathBuf>> {
+        match list {
+            Value::Array(paths) => paths
+                .into_iter()
+                .map(|path| match path {
+                    Value::String(path) => Ok(PathBuf::from(OsStr::from_bytes(path.as_bytes()))),
+                    other => bail!("nvim gave a path as {other}"),
+                })
+                .collect(),
+            // An empty Lua table is ambiguous, and may come back as a map.
+            Value::Map(entries) if entries.is_empty() => Ok(Vec::new()),
+            other => bail!("nvim listed paths as {other}"),
         }
     }
 
@@ -457,11 +486,11 @@ mod tests {
     }
 
     /// nvim's cursor once it is in a file, within 5s.
-    fn place_in_file(server: &mut Server) -> Place {
+    fn place_in_file(server: &mut Server) -> Cursor {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(place) = server.place().unwrap() {
-                return place;
+            if let Some(cursor) = server.place().unwrap() {
+                return cursor;
             }
             assert!(Instant::now() < deadline, "nvim never showed a file");
             std::thread::sleep(Duration::from_millis(20));
@@ -508,54 +537,53 @@ mod tests {
     }
 
     #[test]
-    fn the_attaching_ui_lands_on_the_place() {
+    fn the_attaching_ui_opens_a_new_file_at_its_top() {
         let dir = TempDir::new();
         let path = five_lines(&dir);
         let mut server = started_server(dir.path());
-        let place = Place { path, line: 3 };
 
-        server.prepare_attach(Some(&place)).unwrap();
+        server.prepare_attach(Some(&path)).unwrap();
         server.attach_test_ui().unwrap();
 
-        assert_eq!(place_in_file(&mut server), place);
+        assert_eq!(place_in_file(&mut server).place, Place { path, line: 1 });
     }
 
     #[test]
-    fn a_place_past_the_end_lands_on_the_last_line() {
+    fn reopening_a_file_keeps_the_cursor_where_nvim_left_it() {
         let dir = TempDir::new();
         let path = five_lines(&dir);
         let mut server = started_server(dir.path());
+        let leave = "vim.cmd.edit(vim.fn.fnameescape(...)) vim.api.nvim_win_set_cursor(0, {4, 0}) vim.cmd.enew()";
+        server
+            .lua(leave, vec![path.to_str().unwrap().into()])
+            .unwrap();
 
-        let place = Place {
-            path: path.clone(),
-            line: 99,
-        };
-        server.prepare_attach(Some(&place)).unwrap();
+        server.prepare_attach(Some(&path)).unwrap();
         server.attach_test_ui().unwrap();
 
-        assert_eq!(place_in_file(&mut server), Place { path, line: 5 });
+        assert_eq!(place_in_file(&mut server).place.line, 4);
     }
 
     #[test]
-    fn landing_in_the_current_modified_buffer_keeps_its_changes() {
+    fn opening_the_current_modified_buffer_keeps_its_changes_and_cursor() {
         let dir = TempDir::new();
         let path = five_lines(&dir);
         let mut server = started_server(dir.path());
-        let edit = "vim.cmd.edit(vim.fn.fnameescape(...)); vim.api.nvim_buf_set_lines(0, 0, 1, false, {'one'})";
+        let edit = "vim.cmd.edit(vim.fn.fnameescape(...)) vim.api.nvim_buf_set_lines(0, 0, 1, false, {'one'}) \
+                    vim.api.nvim_win_set_cursor(0, {3, 0})";
         server
             .lua(edit, vec![path.to_str().unwrap().into()])
             .unwrap();
-        let place = Place { path, line: 4 };
 
-        server.prepare_attach(Some(&place)).unwrap();
+        server.prepare_attach(Some(&path)).unwrap();
         server.attach_test_ui().unwrap();
 
-        let landed = place_in_file(&mut server);
+        let landed = place_in_file(&mut server).place.line;
         let state = lua_string(
             &mut server,
             "return vim.fn.getline(1) .. ' ' .. tostring(vim.bo.modified) .. ' ' .. vim.v.errmsg",
         );
-        assert_eq!((landed, state.as_str()), (place, "one true "));
+        assert_eq!((landed, state.as_str()), (3, "one true "));
     }
 
     #[test]
@@ -570,9 +598,7 @@ mod tests {
                            vim.api.nvim_exec_autocmds('FileType', { buffer = args.buf }) end })";
         server.lua(lazy_loader, Vec::new()).unwrap();
 
-        server
-            .prepare_attach(Some(&Place { path, line: 1 }))
-            .unwrap();
+        server.prepare_attach(Some(&path)).unwrap();
         server.attach_test_ui().unwrap();
         place_in_file(&mut server);
 
@@ -580,15 +606,28 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_file_on_attach_fires_gzy_edit_with_it_current() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let mut server = started_server(dir.path());
+        let record = "_G.gzy_edits = {} vim.api.nvim_create_autocmd('User', { pattern = 'GzyEdit', \
+                      callback = function() table.insert(_G.gzy_edits, vim.api.nvim_buf_get_name(0)) end })";
+        server.lua(record, Vec::new()).unwrap();
+
+        server.prepare_attach(Some(&path)).unwrap();
+        server.attach_test_ui().unwrap();
+        place_in_file(&mut server);
+
+        let edits = lua_string(&mut server, "return table.concat(_G.gzy_edits, ',')");
+        assert_eq!(edits, path.to_str().unwrap());
+    }
+
+    #[test]
     fn a_file_opened_on_attach_is_listed() {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
-        let place = Place {
-            path: five_lines(&dir),
-            line: 1,
-        };
 
-        server.prepare_attach(Some(&place)).unwrap();
+        server.prepare_attach(Some(&five_lines(&dir))).unwrap();
         server.attach_test_ui().unwrap();
         place_in_file(&mut server);
 
@@ -602,11 +641,7 @@ mod tests {
     fn an_edit_whose_ui_left_before_it_ran_is_dropped() {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
-        let place = Place {
-            path: five_lines(&dir),
-            line: 1,
-        };
-        server.prepare_attach(Some(&place)).unwrap();
+        server.prepare_attach(Some(&five_lines(&dir))).unwrap();
 
         // UIEnter with no UI left attached; vim.wait runs the scheduled edit.
         let enter =
@@ -621,17 +656,136 @@ mod tests {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
         server.attach_test_ui().unwrap();
-        let place = Place {
-            path: five_lines(&dir),
-            line: 1,
-        };
-        server.prepare_attach(Some(&place)).unwrap();
+        server.prepare_attach(Some(&five_lines(&dir))).unwrap();
 
         let supersede = "vim.api.nvim_exec_autocmds('UIEnter', {}) require('gzy').prepare_attach(nil) \
                          vim.wait(100, function() return false end)";
         server.lua(supersede, Vec::new()).unwrap();
 
         assert_eq!(server.place().unwrap(), None);
+    }
+
+    /// Opens five.txt, inserts two unsaved lines above its first, then runs the Lua `then`.
+    fn insert_unsaved_above(server: &mut Server, path: &Path, then: &str) {
+        let insert = format!(
+            "vim.cmd.edit(vim.fn.fnameescape(...)) \
+             vim.api.nvim_buf_set_lines(0, 0, 0, false, {{'a', 'b'}}) {then}"
+        );
+        server
+            .lua(&insert, vec![path.to_str().unwrap().into()])
+            .unwrap();
+    }
+
+    #[test]
+    fn place_in_an_unsaved_buffer_is_its_line_on_disk() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let mut server = started_server(dir.path());
+
+        insert_unsaved_above(&mut server, &path, "vim.api.nvim_win_set_cursor(0, {5, 0})");
+
+        let cursor = Cursor {
+            place: Place { path, line: 3 },
+            buffer: Buffer::Unsaved,
+        };
+        assert_eq!(server.place().unwrap(), Some(cursor));
+    }
+
+    #[test]
+    fn place_on_an_unsaved_inserted_line_is_the_line_after_it_on_disk() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let mut server = started_server(dir.path());
+
+        insert_unsaved_above(&mut server, &path, "vim.api.nvim_win_set_cursor(0, {2, 0})");
+
+        assert_eq!(
+            server.place().unwrap().map(|cursor| cursor.place.line),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn place_on_an_unsaved_line_added_at_the_end_is_the_last_line_on_disk() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let mut server = started_server(dir.path());
+        let append = "vim.cmd.edit(vim.fn.fnameescape(...)) \
+                      vim.api.nvim_buf_set_lines(0, 5, 5, false, {'six'}) \
+                      vim.api.nvim_win_set_cursor(0, {6, 0})";
+
+        server
+            .lua(append, vec![path.to_str().unwrap().into()])
+            .unwrap();
+
+        assert_eq!(
+            server.place().unwrap().map(|cursor| cursor.place.line),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn place_in_an_unsaved_file_with_mixed_line_endings_matches_unchanged_lines() {
+        let dir = TempDir::new();
+        let path = dir.path().join("mixed.txt");
+        std::fs::write(&path, "one\r\ntwo\r\nthree\n").unwrap();
+        let mut server = started_server(dir.path());
+        // nvim reads a file with some LF-only lines as unix, keeping the CRs in the buffer.
+        let change = "vim.cmd.edit(vim.fn.fnameescape(...)) \
+                      vim.api.nvim_buf_set_lines(0, 2, 3, false, {'THREE'}) \
+                      vim.api.nvim_win_set_cursor(0, {2, 0}) \
+                      return vim.bo.fileformat";
+
+        let format = server
+            .lua(change, vec![path.to_str().unwrap().into()])
+            .unwrap();
+
+        assert_eq!(
+            (
+                format.as_str(),
+                server.place().unwrap().map(|cursor| cursor.place.line)
+            ),
+            (Some("unix"), Some(2))
+        );
+    }
+
+    #[test]
+    fn place_in_an_unsaved_file_with_a_bom_matches_unchanged_lines() {
+        let dir = TempDir::new();
+        let path = dir.path().join("bom.txt");
+        std::fs::write(&path, "\u{feff}one\ntwo\n").unwrap();
+        let mut server = started_server(dir.path());
+        let change = "vim.cmd.edit(vim.fn.fnameescape(...)) \
+                      vim.api.nvim_buf_set_lines(0, 1, 2, false, {'TWO'}) \
+                      vim.api.nvim_win_set_cursor(0, {2, 0})";
+
+        server
+            .lua(change, vec![path.to_str().unwrap().into()])
+            .unwrap();
+
+        assert_eq!(
+            server.place().unwrap().map(|cursor| cursor.place.line),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn place_after_changing_only_the_fileformat_is_unshifted() {
+        let dir = TempDir::new();
+        let path = dir.path().join("dos.txt");
+        std::fs::write(&path, "one\r\ntwo\r\nthree\r\n").unwrap();
+        let mut server = started_server(dir.path());
+        let change = "vim.cmd.edit(vim.fn.fnameescape(...)) vim.bo.fileformat = 'unix' \
+                      vim.api.nvim_win_set_cursor(0, {3, 0})";
+
+        server
+            .lua(change, vec![path.to_str().unwrap().into()])
+            .unwrap();
+
+        assert_eq!(
+            server.place().unwrap().map(|cursor| cursor.place.line),
+            Some(3)
+        );
     }
 
     #[test]

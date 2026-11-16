@@ -5,8 +5,8 @@ Spec: `SPEC.md`. Idea: `docs/ideas/gzy.md`. Tasks: `tasks/todo.md`.
 ## Overview
 
 A Rust TUI over the `git` CLI, plus one persistent nvim server driven over RPC. v1 delivers: status list,
-nvim-highlighted diff, stage/unstage by file, hunk and line, and a seamless `e` / `<leader>gg` round trip
-that lands on the right hunk in both directions.
+nvim-highlighted diff, stage/unstage by file, hunk and line, and a seamless `e` / `<leader>gg` round trip:
+`e` opens the file as `nvim <file>` does, and the return lands on the hunk under nvim's cursor.
 
 ## Architecture Decisions
 
@@ -16,8 +16,8 @@ that lands on the right hunk in both directions.
 - **Library crate with a thin `main.rs`.** Integration tests and the latency harness drive the real code.
 - **One line-selection patch generator.** Hunk staging is line staging with every line selected, so there is
   one code path and the laws cover both.
-- **`Hunk::target` computed once at parse time** (needs the new-side line count) and shared by navigation,
-  extmarks and `hunk_at`, so the three cannot disagree.
+- **`Hunk::target` computed once at parse time** (needs the new-side line count) and shared by navigation and
+  `hunk_at`, so the two cannot disagree.
 - **All Lua lives in `src/nvim/gzy.lua`**, sent once per server start with `nvim_exec_lua`; Rust calls named
   functions in it. No plugin install.
 - **Highlighting reads snapshots, never live buffers.** Unsaved edits cannot shift colours.
@@ -31,7 +31,7 @@ T2 quit-override spike -----+
 T3 scaffold --> T4 status --> T6 TUI browse --> T7 file staging
             \-> T5 diff ----/        |
                                      v
-                T8 server lifecycle --> T9 switch round trip --> T10 staged/dirty mapping --> T11 extmarks
+                T8 server lifecycle --> T9 switch round trip --> T10 staged/dirty mapping
                         \-> T12 highlight engine --> T13 highlighted diff view
 T5 --> T14 patch generator + laws --> T15 hunk/line staging UI
 T9 --> T16 latency harness + timing log
@@ -64,7 +64,7 @@ all --> T17 CI --> T18 release walk-through
 - [ ] T8: nvim server lifecycle
 - [ ] T9: `e` and return round trip (unstaged pane)
 - [ ] T10: Staged-pane and dirty-buffer mapping
-- [ ] T11: Hunk extmarks
+- [ ] T11: Hunk extmarks (removed: nvim stays plain)
 
 ### Checkpoint 2
 - [ ] Stories 4 and 5 pass manually with a real config; no leaked nvim or socket after quit, panic, SIGTERM

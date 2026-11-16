@@ -8,8 +8,9 @@ A lazygit-style terminal git UI for nvim users, where editing in nvim is the mai
 the git view and the editor is seamless.
 
 User: an nvim user who reviews and stages changes many times a day and wants LSP, their config and their
-colourscheme available the instant they jump from a hunk to the code, and wants to land back on the same
-hunk when they return.
+colourscheme available the instant they jump from the git view to the code, and wants to land back on the
+hunk under their cursor when they return. gzy owns everything git (hunks, diffs, their highlighting); nvim stays
+plain, exactly as `nvim <file>` would show the file.
 
 ### User stories
 
@@ -17,41 +18,39 @@ hunk when they return.
 2. I select a file and see its diff, with the same treesitter highlighting and colourscheme my nvim uses for
    that language.
 3. I stage or unstage a whole file, a hunk, or a selection of lines.
-4. I press `e` on a hunk and I am in nvim, with my config, on that hunk's first changed line, with LSP
-   already attached (warm once a client has attached for that project root).
+4. I press `e` on a file and I am in nvim, with my config, in that file as `nvim <file>` opens it (the top, or
+   where nvim last left the cursor in it), with LSP already attached (warm once a client has attached for
+   that project root). gzy puts nothing of its own into the buffer.
 5. I press `<leader>gg` in nvim, or `:q` / `ZZ` on the last window, and I am back in gzy with the hunk under
    my nvim cursor selected and the status and diff refreshed.
 
 ### Core flows
 
 **Coordinates.** Unstaged diffs are index -> worktree; staged diffs are HEAD -> index. nvim edits the
-worktree, so every jump goes through worktree (disk) lines, and through buffer lines when the buffer has
-unsaved changes. Disk <-> buffer mapping uses nvim's own line diff (`vim.text.diff`, named `vim.diff` in
+worktree, so the return maps nvim's cursor through worktree (disk) lines, and from buffer lines when the buffer
+has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text.diff`, named `vim.diff` in
 0.11) with `result_type = 'indices'`.
 
 **gzy to nvim (`e`)**
-1. Resolve the target worktree line from the hunk's target (`Hunk::target`, computed once at parse time and
-   shared by navigation, extmarks and `FileDiff::hunk_at`):
-   - Hunk with added lines: the span of its added new-side lines; navigation uses the first.
-   - Deletion-only hunk (no added lines, detected from the parsed lines, not from the header length, since
-     context lines count towards it): the first surviving line after the last deleted line, clamped to the
-     last line of the file (line 1 for an empty file).
-   - Staged hunk: the target above, in index coordinates, mapped to the worktree through the current
-     unstaged diff (shifted by lines added or removed above it; a line itself changed in the worktree maps
-     to the start of that unstaged hunk).
-   - Deleted file (missing from the worktree): `e` is refused with `<path> is deleted - nothing to edit`.
+1. Take the selected file. A file missing from the worktree is refused with
+   `<path> is deleted - nothing to edit`.
 2. Over RPC: queue the edit for the attaching UI's `UIEnter`, scheduled out of the autocmd so filetype
-   detection still runs when plugins load on the file's `BufReadPre` (`:buffer`, so the current modified buffer is
-   not refused with E37), then set the cursor, clamped to the buffer; map the disk line to a buffer line if
-   the buffer is modified, and refresh gzy's hunk extmarks in that buffer. Running at `UIEnter` puts a swap
-   file dialog (E325) in the user's UI rather than blocking gzy's request.
+   detection still runs when plugins load on the file's `BufReadPre`. The edit is `:buffer` on the file's
+   buffer (not `:edit`, which refuses the current modified buffer with E37) and sets no cursor: a newly loaded
+   file opens as the user's config opens it, and a loaded one keeps its last cursor in that window. Running at
+   `UIEnter` puts a swap file dialog (E325) in the user's UI rather than blocking gzy's request.
+   With the file current, gzy then fires `User GzyEdit`. The server reached `VimEnter` with no file (`argc()`
+   is 0), so config that acts at `VimEnter` for `nvim <file>` (opening a file explorer, say) hooks this
+   event instead.
 3. Restore the terminal (leave alternate screen, disable raw mode).
 4. Spawn `nvim --remote-ui --server <sock>` on the inherited TTY and await its exit.
 5. On exit: read the server's current buffer path and cursor line over RPC. If the buffer is modified, map
    the buffer line to a disk line and show `<path>: unsaved changes in nvim`. Refresh status and diff, then
    select a hunk for that line, in this order: a hunk containing it in the pane `e` was pressed from
    (unstaged or staged, mapping the line to index coordinates for the staged pane); a hunk containing it in
-   the other pane; the nearest hunk (`FileDiff::hunk_at`) in the originating pane. Re-enter the TUI and draw.
+   the other pane; the nearest hunk (`FileDiff::hunk_at`) in the originating pane, or in the other pane when
+   only that one lists the file (selected even when its diff fails, so the diff pane shows why). Re-enter the
+   TUI and draw.
 
 **nvim to gzy**
 - `<leader>gg` (normal mode) runs `:detach`. Mapped by gzy over RPC after the server reaches `VimEnter`, so
@@ -81,10 +80,6 @@ unsaved changes. Disk <-> buffer mapping uses nvim's own line diff (`vim.text.di
 - gzy then overlays diff colours: on added and deleted lines, the DiffAdd or DiffDelete background from the
   user's colourscheme replaces the syntax background; foregrounds and attributes are kept. Truecolour
   terminals only.
-
-**Hunk extmarks in nvim**
-- Namespace `gzy`. Added and changed lines get a sign and line highlight; deleted lines are shown as
-  `virt_lines` with DiffDelete. Refreshed on each `e`. Cleared from a buffer when it has no hunks.
 
 **Server lifecycle**
 - One server per gzy process: `nvim --embed --headless` with the user's normal config, its RPC channel on
@@ -146,8 +141,7 @@ src/git/diff.rs        -> unified diff parsing: FileDiff, Hunk, DiffLine
 src/git/patch.rs       -> patch generation for hunk/line (un)staging
 src/nvim/mod.rs        -> Server lifecycle and RPC handle
 src/nvim/highlight.rs  -> span requests and caching
-src/nvim/marks.rs      -> hunk extmarks
-src/nvim/gzy.lua       -> Lua run inside the server (keymap, quit override, highlight, marks)
+src/nvim/gzy.lua       -> Lua run inside the server (keymap, quit override, highlight)
 src/ui/                -> status list, diff view, status line widgets
 tests/                 -> integration tests (temp git repos, headless nvim)
 specs/gzy_laws.md      -> laws referenced by property tests
@@ -207,7 +201,7 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
 - **Unit** (in-module `#[cfg(test)]`): status and diff parsers on real git output fixtures captured from
   `git` (not hand-written), including renames, deletions, untracked, binary, `\ No newline at end of file`,
   CRLF and empty files. `FileDiff::hunk_at` edges (before first hunk, between hunks with ties, inside a long
-  hunk near the next one, pure-deletion hunks). Staged-to-worktree and disk-to-buffer line mapping.
+  hunk near the next one, pure-deletion hunks). Worktree-to-index and buffer-to-disk line mapping.
 - **Laws** (proptest, IDs in `specs/gzy_laws.md`), generated file contents and edits, run against real
   `git` in a temp repo. Index state is compared as `git ls-files --stage -z` (mode, blob id, stage, path),
   never as raw `.git/index` bytes, which carry cache metadata. Line laws apply to text files with at least
@@ -226,8 +220,8 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
   renders for the same snapshot buffer. The oracle is an RGB test UI attached with
   `nvim_ui_attach(w, h, { rgb = true, ext_linegrid = true })`, reading each cell's attributes from
   `grid_line` and `hl_attr_define` events. The diff overlay is checked separately: changed lines carry the
-  DiffAdd/DiffDelete background with syntax foregrounds and attributes unchanged. Also: extmarks placed and
-  cleared; the return keymap exists after `VimEnter`; the quit override detaches rather than exits; quitting
+  DiffAdd/DiffDelete background with syntax foregrounds and attributes unchanged. Also: `e` places no
+  cursor; the return keymap exists after `VimEnter`; the quit override detaches rather than exits; quitting
   gzy with a modified buffer prompts instead of stopping the server.
 - **Manual, per release**: switch timing in Ghostty, kitty and iTerm2 with a real config, recorded in the
   PR.
@@ -252,7 +246,7 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
 2. Switch latency at most 100ms in each direction, median of 20 warm switches (LSP client already attached
    to the target workspace), in Ghostty, kitty and iTerm2:
    - gzy to nvim: from gzy reading the `e` key event to the first complete nvim frame (buffer text and
-     cursor at the target line) being written to the terminal.
+     cursor in the opened file) being written to the terminal.
    - nvim to gzy: from the `<leader>gg` handler running to gzy completing its first draw.
    The gzy-to-nvim end point is measured by a harness that runs gzy in a pty and timestamps the first output
    that parses to that frame. This excludes the terminal's own paint time (about one display frame).

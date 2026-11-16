@@ -196,7 +196,8 @@ server, hand the terminal to `nvim --remote-ui`, map `<leader>gg` to `:detach` (
 overrode a mapping), apply T2's quit mechanism, and on return select `hunk_at` for nvim's cursor line.
 
 **Acceptance criteria:**
-- [x] Cursor lands on the hunk target; returning selects the containing or nearest hunk
+- [x] Cursor lands on the hunk target; returning selects the containing or nearest hunk (superseded: `e` now
+  opens the file as `nvim <file>` does and places no cursor; the return selection stands)
 - [x] Deleted file: `e` refused with the spec's message
 - [x] Server death between switches triggers the visible `nvim restarted - LSP cold` path
 
@@ -215,36 +216,30 @@ Hunks are selected in the diff pane: `enter` moves the keys there, `j`/`k` pick 
 
 **Description:** Staged hunk targets map index -> worktree through the unstaged diff; modified buffers map
 disk <-> buffer via `vim.text.diff or vim.diff` (`result_type = 'indices'`); return selection follows the
-spec's originating-pane order.
+spec's originating-pane order. The `e` direction (index -> worktree, disk -> buffer) was removed with the
+cursor placement; the return direction (buffer -> disk, worktree -> index) stays.
 
 **Acceptance criteria:**
-- [ ] Staged change at line 20 with 10 unstaged lines inserted above lands on line 30
-- [ ] Unsaved inserted lines in nvim do not shift the selected hunk; `unsaved changes` notice shown
-- [ ] Returning from a staged hunk with the cursor still inside it reselects that staged hunk
+- [x] Staged change at line 20 with 10 unstaged lines inserted above lands on line 30 (superseded: `e` places
+  no cursor)
+- [x] Unsaved inserted lines in nvim do not shift the selected hunk; `unsaved changes` notice shown
+- [x] Returning from a staged hunk with the cursor still inside it reselects that staged hunk
 
 **Verification:**
-- [ ] `cargo test switch::mapping`, `cargo test --test dirty_buffer`
+- [x] `cargo test --lib git::diff switch:: nvim::` (the dirty-buffer tests are in `src/nvim/mod.rs`, which owns
+  the test UI, rather than `tests/dirty_buffer.rs`)
+- [x] Manual (tmux 3.8, nvim 0.12.4, user config): staged `e` lands on worktree line 30; unsaved lines above
+  and `<leader>gg` show the notice with the staged pane kept; `e` again lands below the unsaved lines (the `e`
+  landing parts are superseded: `e` places no cursor)
 
 **Dependencies:** T9
 **Files likely touched:** `src/switch.rs`, `src/git/diff.rs`, `src/nvim/gzy.lua`, `tests/dirty_buffer.rs`
 **Estimated scope:** M
 
-### T11: Hunk extmarks
+### T11: Hunk extmarks (removed)
 
-**Description:** Namespace `gzy`; added lines get a sign and line highlight, deleted lines `virt_lines`
-with DiffDelete; refreshed on each `e`, cleared when a buffer has no hunks.
-
-**Acceptance criteria:**
-- [ ] Marks sit at `Hunk::target` positions (same source as navigation)
-- [ ] Marks cleared after the file is fully staged
-- [ ] No marks in buffers gzy never opened
-
-**Verification:**
-- [ ] `cargo test --test marks` (reads extmarks back over RPC)
-
-**Dependencies:** T10
-**Files likely touched:** `src/nvim/marks.rs`, `src/nvim/gzy.lua`, `tests/marks.rs`
-**Estimated scope:** S
+Built, then removed at the user's request: the gzy view owns everything git, and nvim stays as plain as
+`nvim <file>`. gzy puts no signs, highlights or virtual lines in nvim, and `e` places no cursor.
 
 ## Checkpoint 2
 - [ ] Stories 4 and 5 pass manually with a real config; no leaks after quit, panic, SIGTERM
@@ -374,7 +369,8 @@ record results and timings in `docs/release/v1.md`; README with install and keys
 
 **Acceptance criteria:**
 - [ ] Every success criterion marked met with evidence, or listed as unmet
-- [ ] README documents keys, nvim >= 0.11, the `<leader>gg` override and known limits
+- [ ] README documents keys, nvim >= 0.11, the `<leader>gg` override, the `User GzyEdit` event for config that
+  acts at `VimEnter`, and known limits
 
 **Verification:**
 - [ ] Manual, recorded in `docs/release/v1.md`

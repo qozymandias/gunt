@@ -24,6 +24,13 @@ impl Side {
             Self::Staged => "Staged",
         }
     }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Unstaged => Self::Staged,
+            Self::Staged => Self::Unstaged,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -309,6 +316,56 @@ impl FileDiff {
             .min_by_key(|(_, hunk)| hunk.distance_to(line))
             .map(|(index, _)| index)
     }
+
+    /// The index of the hunk whose target contains `line`.
+    pub fn hunk_containing(&self, line: u32) -> Option<usize> {
+        self.hunks()
+            .iter()
+            .position(|hunk| hunk.target.contains(&line))
+    }
+
+    /// Where new-side `line` is on the old side; `None` for a line this diff adds.
+    pub fn to_old(&self, line: u32) -> Option<u32> {
+        self.map_line(line, Version::New)
+    }
+
+    /// `line` of version `from`, on the other version; `None` for a line only in `from`.
+    fn map_line(&self, line: u32, from: Version) -> Option<u32> {
+        // A pair of lines known to match, one per version; the lines below them match line for line until the
+        // next hunk.
+        let mut aligned = (1, 1);
+        for hunk in self.hunks() {
+            let (start, after) = hunk.span(from);
+            if line < start {
+                break;
+            }
+            if line < after {
+                return hunk
+                    .lines
+                    .iter()
+                    .find(|diff_line| diff_line.on(from) == Some(line))
+                    .and_then(|diff_line| diff_line.on(from.other()));
+            }
+            aligned = (after, hunk.span(from.other()).1);
+        }
+        Some(line.saturating_sub(aligned.0) + aligned.1)
+    }
+}
+
+/// One of the two versions of a file that a diff compares.
+#[derive(Debug, Clone, Copy)]
+enum Version {
+    Old,
+    New,
+}
+
+impl Version {
+    fn other(self) -> Self {
+        match self {
+            Self::Old => Self::New,
+            Self::New => Self::Old,
+        }
+    }
 }
 
 impl Hunk {
@@ -467,6 +524,31 @@ impl Hunk {
             self.target.start() - line
         } else {
             line.saturating_sub(*self.target.end())
+        }
+    }
+
+    /// The first line this hunk covers in `version`, and the first line after it.
+    fn span(&self, version: Version) -> (u32, u32) {
+        let (start, other) = match version {
+            Version::Old => (self.old_start, LineKind::Added),
+            Version::New => (self.new_start, LineKind::Removed),
+        };
+        let len = self.lines.iter().filter(|line| line.kind != other).count();
+        // At most the header's u32 count, which parsing enforced.
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        match len {
+            // git numbers an empty side by the line before it.
+            0 => (start + 1, start + 1),
+            len => (start, start.saturating_add(len)),
+        }
+    }
+}
+
+impl DiffLine {
+    fn on(&self, version: Version) -> Option<u32> {
+        match version {
+            Version::Old => self.old,
+            Version::New => self.new,
         }
     }
 }
@@ -1098,6 +1180,36 @@ mod tests {
             }
             .hunk_at(1),
             None
+        );
+    }
+
+    #[test]
+    fn hunk_containing_ignores_lines_between_hunks() {
+        let diff = spread_hunks();
+
+        assert_eq!(
+            (diff.hunk_containing(10), diff.hunk_containing(30)),
+            (None, Some(2))
+        );
+    }
+
+    /// 30 lines with two added after line 5 and lines 20 to 22 removed: separate hunks.
+    fn insertion_and_deletion() -> FileDiff {
+        let mut after = numbered(30);
+        after.drain(19..22);
+        after.splice(5..5, ["new a\n".to_owned(), "new b\n".to_owned()]);
+        unstaged(numbered(30).concat(), after.concat())
+    }
+
+    #[test]
+    fn to_old_shifts_back_and_has_nothing_for_added_lines() {
+        let diff = insertion_and_deletion();
+
+        let mapped = [1, 6, 7, 8, 17, 22, 27].map(|line| diff.to_old(line));
+
+        assert_eq!(
+            mapped,
+            [Some(1), None, None, Some(6), Some(15), Some(23), Some(28)]
         );
     }
 }
