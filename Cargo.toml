@@ -1,0 +1,16 @@
+[package]
+name = "gzy"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+crossterm = "0.29"
+nvim-rs = { version = "0.10", features = ["use_tokio"] }
+ratatui = "0.30"
+rootcause = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "signal", "sync", "time"] }
+
+[dev-dependencies]
+insta = "1"
+proptest = "1"

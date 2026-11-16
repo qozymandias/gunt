@@ -1,0 +1,16 @@
+---
+source: src/ui/mod.rs
+expression: terminal.backend()
+---
+"┌ Unstaged (0) ─────────┐┌ Staged: new.txt ────────────────────────────┐"
+"│                       ││renamed from old.txt                         │"
+"│                       ││@@ -1,6 +1,6 @@                              │"
+"│                       ││ one                                         │"
+"│                       ││ two                                         │"
+"└───────────────────────┘│ three                                       │"
+"┌ Staged (1) ───────────┐│-four                                        │"
+"│> R  old.txt -> new.txt││+FOUR                                        │"
+"│                       ││ five                                        │"
+"│                       ││ six                                         │"
+"└───────────────────────┘└─────────────────────────────────────────────┘"
+"j/k move  tab pane  space stage  ^d/^u scroll  r refresh  q quit        "

@@ -1,0 +1,109 @@
+# Implementation Plan: gzy v1
+
+Spec: `SPEC.md`. Idea: `docs/ideas/gzy.md`. Tasks: `tasks/todo.md`.
+
+## Overview
+
+A Rust TUI over the `git` CLI, plus one persistent nvim server driven over RPC. v1 delivers: status list,
+nvim-highlighted diff, stage/unstage by file, hunk and line, and a seamless `e` / `<leader>gg` round trip
+that lands on the right hunk in both directions.
+
+## Architecture Decisions
+
+- **Spikes before code.** The two unverified assumptions the design rests on (switch latency, quit
+  override) are tested first. A failed latency spike stops the plan: embedding nvim's grid replaces
+  attach/detach and the plan is redone.
+- **Library crate with a thin `main.rs`.** Integration tests and the latency harness drive the real code.
+- **One line-selection patch generator.** Hunk staging is line staging with every line selected, so there is
+  one code path and the laws cover both.
+- **`Hunk::target` computed once at parse time** (needs the new-side line count) and shared by navigation,
+  extmarks and `hunk_at`, so the three cannot disagree.
+- **All Lua lives in `src/nvim/gzy.lua`**, sent once per server start with `nvim_exec_lua`; Rust calls named
+  functions in it. No plugin install.
+- **Highlighting reads snapshots, never live buffers.** Unsaved edits cannot shift colours.
+
+## Dependency Graph
+
+```
+T1 latency spike (gate) ----+
+T2 quit-override spike -----+
+                            v
+T3 scaffold --> T4 status --> T6 TUI browse --> T7 file staging
+            \-> T5 diff ----/        |
+                                     v
+                T8 server lifecycle --> T9 switch round trip --> T10 staged/dirty mapping --> T11 extmarks
+                        \-> T12 highlight engine --> T13 highlighted diff view
+T5 --> T14 patch generator + laws --> T15 hunk/line staging UI
+T9 --> T16 latency harness + timing log
+all --> T17 CI --> T18 release walk-through
+```
+
+## Task List
+
+### Phase 0: Prove the design (gate)
+- [ ] T1: Switch latency spike in real terminals (human-run)
+- [ ] T2: Quit override spike
+
+### Checkpoint 0
+- [ ] Median switch under 100ms in each direction in at least one real terminal, else stop and replan
+- [ ] Quit mechanism chosen, or the restart fallback confirmed
+
+### Phase 1: Foundation
+- [ ] T3: Crate scaffold
+- [ ] T4: Status parsing
+- [ ] T5: Diff parsing, hunk targets, `hunk_at`
+
+### Phase 2: Browse and file staging
+- [ ] T6: TUI status list and plain diff view
+- [ ] T7: File-level stage/unstage
+
+### Checkpoint 1
+- [ ] fmt, clippy, tests clean; stories 1 and 3 (file level) pass manually
+
+### Phase 3: The nvim loop
+- [ ] T8: nvim server lifecycle
+- [ ] T9: `e` and return round trip (unstaged pane)
+- [ ] T10: Staged-pane and dirty-buffer mapping
+- [ ] T11: Hunk extmarks
+
+### Checkpoint 2
+- [ ] Stories 4 and 5 pass manually with a real config; no leaked nvim or socket after quit, panic, SIGTERM
+
+### Phase 4: Highlighting
+- [ ] T12: Highlight engine with the RGB-UI oracle
+- [ ] T13: Highlighted diff view with overlay
+
+### Phase 5: Hunk and line staging
+- [ ] T14: Patch generator and staging laws
+- [ ] T15: Hunk and line staging UI
+
+### Checkpoint 3
+- [ ] Laws pass at 256 cases; stories 2 and 3 pass manually
+
+### Phase 6: Measure and ship
+- [ ] T16: Latency harness and switch timing log
+- [ ] T17: CI
+- [ ] T18: Release walk-through
+
+### Checkpoint: Complete
+- [ ] Every success criterion in `SPEC.md` met and recorded
+
+## Parallelisation
+
+After T3: T4 and T5 in parallel. After T8: T9 and T12 in parallel. T14 needs only T5 and can run alongside
+Phase 3. Everything touching `src/app.rs` is sequential.
+
+## Risks and Mitigations
+
+| Risk | Impact | Mitigation |
+|------|--------|------------|
+| Attach/detach slower than 100ms in real terminals | High | T1 gates the plan; fallback is embedding nvim's grid (replan) |
+| No robust quit override | Medium | T2; accepted fallback is a visible restart with LSP cold |
+| Latency harness reproduces the fake-pty artefact (unanswered terminal queries) | Medium | T16 harness answers DA1, OSC 10/11 and DECRQM queries; validated against T1's real-terminal numbers |
+| User configs fight gzy (own `<leader>gg`, session plugins, auto-quit plugins) | Medium | T2 and T18 test against a lazy.nvim config, e.g. LazyVim |
+| `git apply --cached` rejects generated patches on edge cases (no-newline, CRLF) | Medium | Laws in T14 with generators weighted toward those cases |
+| `vim.diff` renamed to `vim.text.diff` in 0.12 | Low | Lua uses `vim.text.diff or vim.diff`; CI covers 0.11 and stable |
+
+## Open Questions
+
+- None blocking. Spec Open Questions 1 and 2 are answered by T2 and T1.

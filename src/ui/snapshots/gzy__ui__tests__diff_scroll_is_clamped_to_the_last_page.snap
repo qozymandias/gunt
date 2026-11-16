@@ -1,0 +1,11 @@
+---
+source: src/ui/mod.rs
+expression: terminal.backend()
+---
+"┌ Unstaged (1┐┌ Unstaged: f.txt ───────┐"
+"│> ?  f.txt  ││+7                      │"
+"└────────────┘│+8                      │"
+"┌ Staged (0) ┐│+9                      │"
+"│            ││+10                     │"
+"└────────────┘└────────────────────────┘"
+"j/k move  tab pane  space stage  ^d/^u s"

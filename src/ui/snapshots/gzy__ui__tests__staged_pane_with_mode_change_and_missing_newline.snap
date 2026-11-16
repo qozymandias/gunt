@@ -1,0 +1,16 @@
+---
+source: src/ui/mod.rs
+expression: "draw(&mut app, 72, 12).backend()"
+---
+"┌ Unstaged (0) ─────────┐┌ Staged: run.sh ─────────────────────────────┐"
+"│                       ││mode 100644 -> 100755                        │"
+"│                       ││@@ -1 +1 @@                                  │"
+"│                       ││-echo a                                      │"
+"│                       ││+echo b                                      │"
+"└───────────────────────┘│\ No newline at end of file                  │"
+"┌ Staged (1) ───────────┐│                                             │"
+"│> M  run.sh            ││                                             │"
+"│                       ││                                             │"
+"│                       ││                                             │"
+"└───────────────────────┘└─────────────────────────────────────────────┘"
+"j/k move  tab pane  space stage  ^d/^u scroll  r refresh  q quit        "
