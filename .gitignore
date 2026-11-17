@@ -1,1 +1,7 @@
 /target
+
+# insta's pending snapshots, left by a failing snapshot test
+*.snap.new
+*.pending-snap
+
+.DS_Store
