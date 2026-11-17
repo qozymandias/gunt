@@ -70,7 +70,7 @@ all --> T17 CI --> T18 release walk-through
 - [ ] Stories 4 and 5 pass manually with a real config; no leaked nvim or socket after quit, panic, SIGTERM
 
 ### Phase 4: Highlighting
-- [ ] T12: Highlight engine with the RGB-UI oracle
+- [x] T12: Highlight engine with the RGB-UI oracle
 - [ ] T13: Highlighted diff view with overlay
 
 ### Phase 5: Hunk and line staging
@@ -79,6 +79,24 @@ all --> T17 CI --> T18 release walk-through
 
 ### Checkpoint 3
 - [ ] Laws pass at 256 cases; stories 2 and 3 pass manually
+
+### Phase 5b: Terminal pane
+- [x] T19: Shell on a pty
+- [x] T20: Pane, focus cycle and redraw on output
+- [x] T21: Input mode
+- [x] T22: Shell lifecycle
+
+### Phase 5c: LSP status
+- [x] T23: LSP progress in the status line
+- [x] T24: Warm the LSP at launch
+
+### Phase 5d: Log pane
+- [x] T25: Log list
+- [x] T26: A commit's files and their diffs
+- [x] T27: `e` from a commit file
+
+### Checkpoint 5d
+- [x] Story 8 and criterion 9 pass live
 
 ### Phase 6: Measure and ship
 - [ ] T16: Latency harness and switch timing log

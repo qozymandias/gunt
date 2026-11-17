@@ -1,6 +1,6 @@
 ---
 source: src/ui/mod.rs
-expression: "draw(&mut app, 72, 8).backend()"
+expression: "draw(&mut app, 72, 17).backend()"
 ---
 "┌ Unstaged (1) ─────────┐┌ Unstaged: f.txt ────────────────────────────┐"
 "│> UU f.txt             ││combined diff of an unmerged path is not supp│"
@@ -8,5 +8,14 @@ expression: "draw(&mut app, 72, 8).backend()"
 "└───────────────────────┘│                                             │"
 "┌ Staged (0) ───────────┐│                                             │"
 "│                       ││                                             │"
+"└───────────────────────┘│                                             │"
+"┌ Log ──────────────────┐│                                             │"
+"│  git rev-parse failed ││                                             │"
+"│                       ││                                             │"
 "└───────────────────────┘└─────────────────────────────────────────────┘"
+"┌ terminal ────────────────────────────────────────────────────────────┐"
+"│                                                                      │"
+"│                                                                      │"
+"│                                                                      │"
+"└──────────────────────────────────────────────────────────────────────┘"
 "git status failed (exit status: 128): fatal: not a git repository (or an"

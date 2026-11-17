@@ -254,12 +254,12 @@ collects treesitter captures including injections, composes them by priority, re
 test compares against an RGB test UI's `grid_line`/`hl_attr_define` cells.
 
 **Acceptance criteria:**
-- [ ] Spans equal nvim's rendered cells for Lua and Markdown-with-fenced-Lua fixtures
-- [ ] Shebang-only script gets its filetype from contents
-- [ ] No parser: returns no spans and reports `no highlighter`
+- [x] Spans equal nvim's rendered cells for Lua and Markdown-with-fenced-Lua fixtures
+- [x] Shebang-only script gets its filetype from contents
+- [x] No parser: returns no spans and reports `no highlighter`
 
 **Verification:**
-- [ ] `cargo test --test highlight`
+- [x] `cargo test --test highlight`
 
 **Dependencies:** T8
 **Files likely touched:** `src/nvim/highlight.rs`, `src/nvim/gzy.lua`, `tests/highlight.rs`,
@@ -277,6 +277,8 @@ the title.
 - [ ] Unstaged diff highlights the disk file, not a modified buffer
 - [ ] Re-selecting an unchanged file does not re-request spans; identical content in `.lua` and `.txt`
       files gets separate cache entries
+- [ ] Unset colours resolve against `Normal`, and `reverse` swaps the resolved colours, as nvim draws them
+      (spans currently leave both to the terminal's defaults)
 
 **Verification:**
 - [ ] `cargo test ui::diff_view` (snapshots), manual check against nvim with 3 colourschemes
@@ -325,6 +327,175 @@ the title.
 ## Checkpoint 3
 - [ ] Laws green; stories 2 and 3 pass manually
 - [ ] Human review
+
+## Phase 5b: Terminal pane (SPEC "Terminal pane", story 6, criterion 8)
+
+### T19: Shell on a pty
+
+**Description:** Vet and add `portable-pty`, `vt100` and `tui-term`. `src/terminal.rs`: start a login shell
+(`$SHELL` if executable, else the passwd shell) on a pty in the repo root with `TERM=xterm-256color`; a reader
+thread feeds a `vt100::Parser` and flags new output; write bytes, resize, report exit status, kill and reap.
+
+**Acceptance criteria:**
+- [x] Output from the shell lands on the parsed screen with nothing reading it from the main thread
+- [x] A resize is seen by the shell (`stty size`)
+- [x] An exited shell reports its status; dropping the shell leaves no process
+
+**Verification:**
+- [x] `cargo test terminal` against a real pty running `/bin/sh`
+
+**Dependencies:** None
+**Files likely touched:** `Cargo.toml`, `src/terminal.rs`, `src/lib.rs`
+**Estimated scope:** S
+
+### T20: Pane, focus cycle and redraw on output
+
+**Description:** Bottom strip a third of the height (at least 3 rows) rendered with `tui-term`. Tab cycles
+Unstaged -> Staged -> Terminal, BackTab reverses. The event loop polls with a 16ms timeout and draws after any
+event or new pty output, resizing the pty to the pane. Shell started in `App::new`.
+
+**Acceptance criteria:**
+- [x] Focus cycle and gzy keys on the focused-but-not-entered terminal (`q`, `e` on the last list file)
+- [x] Output appears without a key press; resizing gzy resizes the shell
+
+**Verification:**
+- [x] `cargo test app`, live tmux check
+
+**Dependencies:** T19
+**Files likely touched:** `src/app.rs`, `src/ui/mod.rs`, `src/ui/terminal_view.rs`, `src/main.rs`
+**Estimated scope:** M
+
+### T21: Input mode
+
+**Description:** Enter on the focused terminal enters input mode; keys are encoded as xterm sends them and
+written to the pty. Esc Esc within 300ms leaves; a single Esc is held until the next key or the deadline.
+Leaving refreshes status and diff. Status line hint; cursor shown only in input mode.
+
+**Acceptance criteria:**
+- [x] `q`, Tab, Ctrl-c and a single Esc reach the shell; Esc Esc leaves and refreshes
+- [x] Encoding matches xterm for chars, Ctrl, Alt, Enter, Backspace, arrows (normal and application mode),
+      Home/End, PgUp/PgDn, Delete, F1-F12
+
+**Verification:**
+- [x] `cargo test app terminal`, live tmux check of Esc Esc (spec: UNVERIFIED that tmux keeps a quick pair apart)
+
+**Dependencies:** T20
+**Files likely touched:** `src/app.rs`, `src/terminal.rs`, `src/ui/mod.rs`
+**Estimated scope:** M
+
+### T22: Shell lifecycle
+
+**Description:** Shell exit shows `shell exited (<status>) - Enter to restart` and Enter restarts. Quit kills
+and reaps the shell. The shell and its output survive an `e` round trip.
+
+**Acceptance criteria:**
+- [x] Spec criterion 8 walked through live in tmux, including SIGKILL of gzy leaving no shell
+- [x] Switch latency (criterion 2) re-measured with the shell running
+
+**Verification:**
+- [x] `cargo test`, live tmux walk-through, switch latency timed black-box in tmux (the spike times a stand-in,
+  not gzy, so it cannot show the shell's cost)
+
+**Dependencies:** T21
+**Files likely touched:** `src/app.rs`, `src/terminal.rs`, `src/ui/terminal_view.rs`
+**Estimated scope:** S
+
+## Phase 5c: LSP status (SPEC "LSP status", story 7)
+
+### T23: LSP progress in the status line
+
+**Description:** nvim pushes the server's LSP clients and their `$/progress` tasks to gzy, which shows them at
+the right end of the status line and redraws when they change.
+
+**Acceptance criteria:**
+- [x] A client's task is shown from `begin` through `report` to `end`, then `<name> ready`
+- [x] A `report` without a message or percentage keeps the previous one
+- [x] Several tasks show the last begun and count the rest; a stopped client is no longer listed
+- [x] A restarted server clears the display
+- [x] Never calls `vim.lsp.status()`
+- [x] Checked live with rust-analyzer under the user's config
+
+**Verification:**
+- [x] `cargo test` (a fake in-process LSP client drives the nvim side), status line snapshots, live run
+
+**Dependencies:** T8
+**Files likely touched:** `src/nvim/gzy.lua`, `src/nvim/mod.rs`, `src/nvim/lsp.rs`, `src/app.rs`, `src/ui/mod.rs`
+**Estimated scope:** S
+
+### T24: Warm the LSP at launch
+
+**Description:** Once the server has started, gzy has it load the first changed file of each filetype, unlisted
+and unshown, so the user's config starts that LSP client before any `e` (SPEC "LSP warm-up").
+
+**Acceptance criteria:**
+- [x] Only the first readable file of each filetype loads, and its LSP client starts without an `e`
+- [x] A file with another nvim's swap file is left unloaded, so `e` still shows the swap dialog
+- [x] A cursor set by `BufReadPost` while warming is where `e` opens the file
+- [x] A loading error is shown at the next UI attach, and the next file is tried
+- [x] Asked once per server
+- [x] Checked live with rust-analyzer under the user's config
+
+**Verification:**
+- [x] `cargo test` (fake LSP client enabled for a filetype; a second nvim holding a swap file)
+
+**Dependencies:** T23
+**Files likely touched:** `src/nvim/gzy.lua`, `src/nvim/mod.rs`, `src/app.rs`
+**Estimated scope:** S
+
+## Phase 5d: Log pane (SPEC "Log pane", story 8)
+
+### T25: Log list
+
+**Description:** A third left-column list showing `HEAD`'s commits, paged 200 at a time from a pinned commit
+id, in the Tab cycle, re-read on every status refresh keeping the selected commit.
+
+**Acceptance criteria:**
+- [x] Rows in `git log` order (abbreviated hash, subject); the next page loads near the end, with no duplicate
+  or missing commit even when `HEAD` moves between pages
+- [x] Tab cycles Unstaged -> Staged -> Log -> Terminal; an empty repo shows `no commits yet`
+- [x] A refresh after a new commit keeps the selected commit selected, past the first page too; a commit gone
+  from the history selects the top row
+
+**Verification:**
+- [x] `cargo test` (temp repos with real `git`), list snapshot; live run with Checkpoint 5d
+
+**Dependencies:** None
+**Files likely touched:** `src/git/log.rs`, `src/git/mod.rs`, `src/app.rs`, `src/ui/mod.rs`, `src/ui/log_view.rs`
+**Estimated scope:** M
+
+### T26: A commit's files and their diffs
+
+**Description:** Enter on a commit lists its changed files against its first parent (empty tree for a root);
+selecting one shows its diff in the diff pane with the usual hunk keys; Esc returns to the commit.
+
+**Acceptance criteria:**
+- [x] Root, rename, deletion and merge commits list the files `git show --first-parent` (`-m`) lists
+- [x] Each file's diff matches git's patch hunk for hunk, a rename next to a new `a/c` included
+- [x] Esc returns to the same commit; a refresh that loses the commit closes its files; staging keys inert
+
+**Verification:**
+- [x] `cargo test`; live run with Checkpoint 5d
+
+**Dependencies:** T25
+**Files likely touched:** `src/git/log.rs`, `src/git/diff.rs`, `src/app.rs`, `src/ui/mod.rs`, `src/ui/log_view.rs`
+**Estimated scope:** M
+
+### T27: `e` from a commit file
+
+**Description:** `e` on a commit file opens the worktree file at the first line of the selected hunk's target,
+clamped to the buffer; with no hunk it opens as `e` does elsewhere. The return keeps the commit file and hunk.
+
+**Acceptance criteria:**
+- [x] The cursor lands on the hunk's line, clamped when the file has since shrunk
+- [x] A file gone from the worktree is refused; no hunk opens without a cursor
+- [x] Back from nvim the same commit file and hunk are selected; `e` on a commit row says to press Enter
+
+**Verification:**
+- [x] `cargo test` (headless nvim with the test UI), live run
+
+**Dependencies:** T26
+**Files likely touched:** `src/app.rs`, `src/switch.rs`, `src/nvim/mod.rs`, `src/nvim/gzy.lua`
+**Estimated scope:** S
 
 ## Phase 6: Measure and ship
 

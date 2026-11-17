@@ -1,8 +1,11 @@
 //! Rendering. Widgets read `App` and record the sizes key handling needs; they never run git.
 
 mod diff_view;
+mod log_view;
+mod lsp_view;
 mod quit_prompt;
 mod status_view;
+mod terminal_view;
 
 use ratatui::{
     Frame,
@@ -12,40 +15,85 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, Pane},
+    app::{App, Focus, Keys, Pane},
     git::diff::Side,
 };
 
-impl Pane {
-    fn hints(self) -> &'static str {
-        match self {
-            Self::Files => {
+impl App {
+    fn hints(&self) -> &'static str {
+        match (self.pane, self.focus) {
+            (Pane::Files, Focus::Status(_)) => {
                 "j/k move  enter hunks  e edit  space stage  tab pane  ^d/^u scroll  r refresh  q quit"
             }
-            Self::Diff => "j/k hunk  e edit  esc files  ^d/^u scroll  r refresh  q quit",
+            (Pane::Files, Focus::Log) if self.log.files.is_some() => {
+                "j/k move  enter hunks  e edit  esc log  tab pane  ^d/^u scroll  r refresh  q quit"
+            }
+            (Pane::Files, Focus::Log) => "j/k move  enter files  tab pane  r refresh  q quit",
+            (Pane::Diff, _) => "j/k hunk  e edit  esc files  ^d/^u scroll  r refresh  q quit",
+            (Pane::Terminal(Keys::Gzy), _) => "enter type  e edit  tab pane  r refresh  q quit",
+            (Pane::Terminal(Keys::Shell | Keys::ShellHoldingEsc(_)), _) => {
+                "TERMINAL - Esc Esc to leave"
+            }
         }
     }
 }
 
 impl App {
     pub(crate) fn render(&mut self, frame: &mut Frame) {
-        let [main, status_line] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+        // A third of the height for the terminal, but never fewer rows than its borders and one line.
+        let terminal_rows = (frame.area().height / 3).max(3);
+        let [main, terminal, status_line] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(terminal_rows),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
         let [lists, diff] =
             Layout::horizontal([Constraint::Percentage(35), Constraint::Fill(1)]).areas(main);
-        let [unstaged, staged] = Layout::vertical([Constraint::Fill(1); 2]).areas(lists);
+        let [unstaged, staged, log] = Layout::vertical([Constraint::Fill(1); 3]).areas(lists);
         self.render_list(frame, unstaged, Side::Unstaged);
         self.render_list(frame, staged, Side::Staged);
+        self.render_log(frame, log);
         self.render_diff(frame, diff);
+        self.render_terminal(frame, terminal);
         let status = match &self.message {
             // git's stderr can run to several lines; the status line has one.
             Some(message) => {
                 let message = message.lines().collect::<Vec<_>>().join(" ");
                 Line::styled(sanitise(message.as_bytes()), Style::new().red())
             }
-            None => Line::styled(self.pane.hints(), Style::new().dark_gray()),
+            None => Line::styled(self.hints(), Style::new().dark_gray()),
         };
-        frame.render_widget(status, status_line);
+        let lsp = self.lsp_line();
+        let width = |line: &Line| u16::try_from(line.width()).unwrap_or(u16::MAX);
+        // A message keeps its width and the LSP clients get the rest; key hints give way to them instead.
+        let (fixed, constraints) = match self.message {
+            Some(_) => (
+                width(&status),
+                [Constraint::Length(width(&status)), Constraint::Fill(1)],
+            ),
+            None => (
+                width(&lsp),
+                [Constraint::Fill(1), Constraint::Length(width(&lsp))],
+            ),
+        };
+        // The gap only when both sides keep a column: ratatui takes spacing before `Length`.
+        let gap = if lsp.width() == 0 || fixed.saturating_add(2) >= status_line.width {
+            0
+        } else {
+            2
+        };
+        let [status_area, lsp_area] = Layout::horizontal(constraints)
+            .spacing(gap)
+            .areas(status_line);
+        // Left-aligned when cut, so the first client's name is what stays.
+        let lsp = if lsp.width() <= usize::from(lsp_area.width) {
+            lsp.right_aligned()
+        } else {
+            lsp
+        };
+        frame.render_widget(status, status_area);
+        frame.render_widget(lsp, lsp_area);
         self.render_quit_prompt(frame, main);
     }
 }
@@ -83,7 +131,11 @@ mod tests {
     };
 
     use super::*;
-    use crate::{app::QuitPrompt, test_support::TempRepo};
+    use crate::{
+        app::QuitPrompt,
+        nvim::{ClientState, LspClient, Task},
+        test_support::TempRepo,
+    };
 
     fn draw(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -104,7 +156,7 @@ mod tests {
         repo.git(["add", "added.txt"]);
         let mut app = repo.app();
 
-        insta::assert_snapshot!(draw(&mut app, 72, 12).backend());
+        insta::assert_snapshot!(draw(&mut app, 72, 17).backend());
     }
 
     #[test]
@@ -118,7 +170,7 @@ mod tests {
         std::fs::set_permissions(repo.path().join("run.sh"), executable).unwrap();
         let mut app = repo.app();
 
-        insta::assert_snapshot!(draw(&mut app, 72, 12).backend());
+        insta::assert_snapshot!(draw(&mut app, 72, 17).backend());
     }
 
     #[test]
@@ -129,7 +181,116 @@ mod tests {
         std::fs::remove_dir_all(repo.path().join(".git")).unwrap();
         app.handle(KeyEvent::from(KeyCode::Char('r')));
 
+        insta::assert_snapshot!(draw(&mut app, 72, 17).backend());
+    }
+
+    #[test]
+    fn the_focused_log_shows_hash_and_subject_under_the_staged_list() {
+        let repo = TempRepo::new();
+        repo.git(["commit", "-q", "--allow-empty", "-m", "first"]);
+        repo.git([
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "second\tsubject\n\nbody",
+        ]);
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Tab));
+        app.handle(KeyEvent::from(KeyCode::Tab));
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+
+        insta::assert_snapshot!(draw(&mut app, 72, 20).backend());
+    }
+
+    #[test]
+    fn an_open_commit_lists_its_files_in_place_of_the_log_with_the_selected_ones_diff() {
+        let repo = TempRepo::new();
+        repo.write("a", "1\n2\n");
+        repo.write("gone", "x\n");
+        repo.git(["add", "-A"]);
+        repo.git(["commit", "-q", "-m", "first"]);
+        repo.git(["mv", "a", "b"]);
+        repo.git(["rm", "-q", "gone"]);
+        repo.write("new", "n\n");
+        repo.git(["add", "-A"]);
+        repo.git(["commit", "-q", "-m", "second"]);
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Tab));
+        app.handle(KeyEvent::from(KeyCode::Tab));
+        app.handle(KeyEvent::from(KeyCode::Enter));
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+
+        insta::assert_snapshot!(draw(&mut app, 72, 20).backend());
+    }
+
+    #[test]
+    fn a_branch_with_no_commits_says_so_in_the_log() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+
+        insta::assert_snapshot!(draw(&mut app, 72, 14).backend());
+    }
+
+    fn lsp_clients() -> Vec<LspClient> {
+        vec![
+            LspClient {
+                name: "rust-analyzer".to_owned(),
+                state: ClientState::Working(Task {
+                    title: "Indexing".to_owned(),
+                    message: Some("210/468 (core)".to_owned()),
+                    percentage: Some(45),
+                    others: 1,
+                }),
+            },
+            LspClient {
+                name: "lua_ls".to_owned(),
+                state: ClientState::Ready,
+            },
+        ]
+    }
+
+    #[test]
+    fn lsp_clients_take_the_right_of_the_status_line_from_the_hints() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+        app.lsp = Ok(lsp_clients());
+
+        insta::assert_snapshot!(draw(&mut app, 100, 8).backend());
+    }
+
+    #[test]
+    fn a_message_keeps_its_width_and_the_lsp_clients_are_cut() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+        app.lsp = Ok(lsp_clients());
+        app.message = Some("nvim restarted - LSP cold".to_owned());
+
         insta::assert_snapshot!(draw(&mut app, 72, 8).backend());
+    }
+
+    #[test]
+    fn a_message_as_wide_as_the_line_loses_no_column_to_the_lsp_gap() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+        app.lsp = Ok(lsp_clients());
+        let message = "x".repeat(40);
+        app.message = Some(message.clone());
+
+        let terminal = draw(&mut app, 40, 8);
+
+        let buffer = terminal.backend().buffer();
+        let status = (0..40).map(|x| buffer[(x, 7)].symbol()).collect::<String>();
+        assert_eq!(status, message);
+    }
+
+    #[test]
+    fn an_unreadable_lsp_report_is_shown_in_its_place() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+        app.lsp = Err("percentage is 49.6, not a count".to_owned());
+
+        insta::assert_snapshot!(draw(&mut app, 100, 8).backend());
     }
 
     #[test]
@@ -139,7 +300,7 @@ mod tests {
         let mut app = repo.app();
         app.diff_scroll = 100;
 
-        let terminal = draw(&mut app, 40, 7);
+        let terminal = draw(&mut app, 40, 10);
 
         // 11 rows (header and 10 lines) in a 4-row pane.
         assert_eq!(app.diff_scroll, 7);
@@ -162,7 +323,7 @@ mod tests {
         app.handle(KeyEvent::from(KeyCode::Enter));
         app.handle(KeyEvent::from(KeyCode::Char('j')));
 
-        insta::assert_snapshot!(draw(&mut app, 72, 8).backend());
+        insta::assert_snapshot!(draw(&mut app, 72, 11).backend());
     }
 
     #[test]
@@ -172,12 +333,12 @@ mod tests {
         repo.write("long.txt", lines);
         let mut app = repo.app();
         app.diff_scroll = 65_535;
-        draw(&mut app, 40, 7);
+        draw(&mut app, 40, 10);
         (0..4000).for_each(|_| {
             app.handle(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         });
 
-        let screen = draw(&mut app, 40, 7).backend().to_string();
+        let screen = draw(&mut app, 40, 10).backend().to_string();
 
         assert!(screen.contains("+70000 "), "{screen}");
     }
@@ -192,7 +353,7 @@ mod tests {
         repo.git(["add", "new.txt"]);
         let mut app = repo.app();
 
-        let terminal = draw(&mut app, 72, 12);
+        let terminal = draw(&mut app, 72, 17);
 
         let screen = terminal.backend().to_string();
         assert!(
@@ -216,7 +377,7 @@ mod tests {
             error: Some("E212: Can't open file for writing".into()),
         });
 
-        insta::assert_snapshot!(draw(&mut app, 72, 12).backend());
+        insta::assert_snapshot!(draw(&mut app, 72, 17).backend());
     }
 
     #[test]
@@ -231,7 +392,33 @@ mod tests {
             error: Some("E212: Can't open file for writing".into()),
         });
 
-        insta::assert_snapshot!(draw(&mut app, 72, 12).backend());
+        insta::assert_snapshot!(draw(&mut app, 72, 17).backend());
+    }
+
+    #[test]
+    fn terminal_pane_runs_along_the_bottom() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::BackTab));
+        draw(&mut app, 72, 15);
+        let shell = app.shell.as_mut().unwrap();
+        shell.write(b"hello\n").unwrap();
+        // The tty echoes the line and `cat` writes it back.
+        shell.wait_for_screen("hello\nhello");
+
+        insta::assert_snapshot!(draw(&mut app, 72, 15).backend());
+    }
+
+    #[test]
+    fn terminal_input_mode_shows_the_cursor_and_how_to_leave() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::BackTab));
+        app.handle(KeyEvent::from(KeyCode::Enter));
+
+        insta::assert_snapshot!(draw(&mut app, 72, 15).backend());
     }
 
     #[test]

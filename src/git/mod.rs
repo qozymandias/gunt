@@ -13,6 +13,7 @@ use rootcause::prelude::*;
 use crate::version::Version;
 
 pub mod diff;
+pub mod log;
 pub mod stage;
 pub mod status;
 

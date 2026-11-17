@@ -23,6 +23,15 @@ plain, exactly as `nvim <file>` would show the file.
    that project root). gzy puts nothing of its own into the buffer.
 5. I press `<leader>gg` in nvim, or `:q` / `ZZ` on the last window, and I am back in gzy with the hunk under
    my nvim cursor selected and the status and diff refreshed.
+6. I Tab to the terminal pane along the bottom, press Enter, and run commands in my shell in the repo root
+   (tests, `git log`, a build). Esc Esc hands the keys back to gzy, which refreshes the status. The shell, its
+   history and anything still running survive a trip into nvim and back.
+7. Back in gzy after `e`, I see in the status line what the server's language servers are doing (for example
+   rust-analyzer indexing, with its percentage), and when they are ready, so I know whether the next `e`
+   lands in a warm LSP.
+8. I Tab to the Log list and browse the current branch's commits. Enter on one lists the files it changed;
+   selecting a file shows that commit's diff of it in the diff pane, as gzy shows any diff. `e` opens the file
+   in nvim at the selected hunk's line, and I come back to the same commit file. Esc returns to the log.
 
 ### Core flows
 
@@ -37,7 +46,8 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 2. Over RPC: queue the edit for the attaching UI's `UIEnter`, scheduled out of the autocmd so filetype
    detection still runs when plugins load on the file's `BufReadPre`. The edit is `:buffer` on the file's
    buffer (not `:edit`, which refuses the current modified buffer with E37) and sets no cursor: a newly loaded
-   file opens as the user's config opens it, and a loaded one keeps its last cursor in that window. Running at
+   file opens as the user's config opens it, and a loaded one keeps its last cursor in that window (a file the
+   LSP warm-up loaded first shows where its `BufReadPost` put the cursor). Running at
    `UIEnter` puts a swap file dialog (E325) in the user's UI rather than blocking gzy's request.
    With the file current, gzy then fires `User GzyEdit`. The server reached `VimEnter` with no file (`argc()`
    is 0), so config that acts at `VimEnter` for `nvim <file>` (opening a file explorer, say) hooks this
@@ -55,7 +65,7 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 **nvim to gzy**
 - `<leader>gg` (normal mode) runs `:detach`. Mapped by gzy over RPC after the server reaches `VimEnter`, so
   the user's `mapleader` is in effect. Overrides any existing user mapping on that key, and gzy says so once
-  in its status line.
+  in its status line. gzy's nvim runs with `g:gzy` set to `1`, so a config can leave the key to gzy there.
 - `:q` / `:wq` / `:x` / `ZZ` / `ZQ` on the last window detach instead of exiting the server, via `ExitPre`
   (see `docs/spikes/quit-override.md`). With modified buffers, nvim's own rules are reproduced (refuse,
   `'confirm'` dialog, `'autowriteall'`, `!` discards) and the UI detaches only once none is left modified.
@@ -68,12 +78,22 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   unsaved edits: unstaged diff = index (old) and worktree file on disk (new); staged diff = HEAD (old) and
   index (new). Each snapshot is loaded into a scratch buffer with `filetype` from
   `vim.filetype.match { buf = snapshot, filename = path }`, so content-based detection (shebangs) still
-  works.
+  works. The snapshot is read as nvim reads a file: without a UTF-8 byte order mark when `fileencodings`
+  includes `ucs-bom` (span columns still count it), and without CRs when `fileformat=dos` applies (forced by a
+  lone `dos` in `fileformats`, or detected when every line ends in CRLF); otherwise CRs are kept. UTF-16 and
+  UTF-32 snapshots are not decoded.
 - A Lua module embedded in the binary (`include_str!`) and executed over `nvim_exec_lua` returns spans
   `(line, start_col, end_col, fg, bg, bold, italic, underline)` for requested line ranges, from treesitter
   captures including injections. Overlapping captures are composed the way nvim composes them: applied in
-  priority order, later attributes overriding earlier ones only where set. Plain text when the filetype
-  has no parser; gzy shows `no highlighter` for that file in the diff title so the degradation is visible.
+  order of priority, then tree (an injection after its parent), then capture order; colours override where
+  set and bold/italic/underline add up unless the group is `nocombine` (nvim's `hl_combine_attr`). Any of
+  nvim's underline styles (curly, double, dotted, dashed) counts as an underline. On nvim 0.12 a capture is
+  clipped to its tree's included regions, as 0.12's highlighter does; 0.11's highlighter clips only to the rows
+  of the tree's root, and so does gzy there. Overlapping requested ranges are merged, so each span comes once.
+  Base colours (`Normal`) and `reverse` are not applied yet: an unset colour is the terminal's default. Plain
+  text when the filetype has no parser; gzy shows `no highlighter` for that file in the diff title so the
+  degradation is visible. The scratch buffer is created and wiped with every autocommand ignored, so no
+  plugin or LSP client attaches to it.
 - Scope of "matches the editor": the treesitter layer under the user's colourscheme. LSP semantic tokens,
   legacy `:syntax` and other plugins' extmarks are not reproduced, so a config that relies on them will look
   different in gzy.
@@ -100,6 +120,112 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   Never a silent restart.
 - Startup checks `nvim --version` is at least 0.11 and fails with a clear message otherwise.
 
+**LSP status**
+- The right end of the status line shows each language server client of the server, ordered by client id and
+  joined by ` | `: `<name>: <title>[ <n>%][ <message>][ (+<k>)]` while it has work in progress, else
+  `<name> ready`. A message keeps its width and the LSP text gets the rest, cut at its end so the first name
+  stays; otherwise the key hints give way to the LSP text. Nothing is shown before a client attaches, which is
+  at launch for a filetype gzy warms (below), else only after an `e`.
+- A client's work is its `$/progress` tasks (`LspProgress` autocmds: `begin`, `report`, `end`). The one shown
+  is the last begun; `+<k>` counts the others still running. A `report` without a message or percentage keeps
+  the previous one, as the LSP specification has it (`WorkDoneProgressReport`). `end` drops the task.
+- Clients are listed from `vim.lsp.get_clients()` on each change (`LspAttach`, `LspDetach`, `LspProgress`, and
+  a client's exit), leaving out stopped ones (`Client:is_stopped()`), as the client object outlives its
+  `LspDetach`. A client exiting with no buffer attached fires no event, so gzy joins a copy of its private
+  `_on_exit_cbs` list for each client it lists (present in 0.11 and 0.12); without that list nvim warns once and
+  such an exit shows only at the next LSP event. gzy never calls `vim.lsp.status()`: it drains each client's
+  progress messages, which would steal them from the user's statusline plugins.
+- nvim pushes each change as a `gzy_lsp` notification; gzy keeps only the latest and redraws when it changed,
+  including while it waits for keys. A restarted server clears the display.
+- A notification gzy cannot read shows `lsp: <why>` in that place instead.
+
+**LSP warm-up**
+- Once the server has started, gzy asks it once (again after a restart) to load the changed files, unstaged
+  then staged: the first readable file of each filetype (`vim.filetype.match` on the name, else on the first
+  4 KiB for a script known by its `#!` line) is loaded unlisted and unshown
+  with `bufload()`, so the user's `FileType` autocmds start its LSP client before any `e`. A clean repo starts
+  nothing until `e`. nvim answers at once and loads one file per scheduled step, so gzy's requests run between.
+- `bufload()` opens a file past an existing swap file. gzy loads with `shortmess` `A` (the ATTENTION message
+  would wait at a more-prompt with no UI) and unloads the file again when nvim had to take a swap name other
+  than `.swp`, even when a hook failed while loading it, trying the next file of that filetype; the swap dialog
+  then shows on `e` as usual.
+- `bufload()` reads in nvim's autocmd window, so a cursor the user's `BufReadPost` sets (restoring the `'"`
+  mark, say) would be lost; gzy takes it at the `BufWinEnter` that `bufload()` fires in that window after every
+  `BufReadPost` autocmd, and puts it back when the buffer is first shown in a window.
+- The user's `BufRead` and `FileType` hooks run at launch for these files. An error while loading one is shown
+  in nvim at the next UI attach (it would otherwise sit unseen in `:messages`), and the next file of that
+  filetype is tried. A request that fails shows in gzy's message line.
+
+**Terminal pane**
+- Layout: a full-width strip along the bottom, above the status line, a third of the height (at least 3
+  rows); the lists and diff share the rest as before.
+- Shell: a login shell, `$SHELL` if executable, else the passwd entry's shell, cwd the repo root,
+  `TERM=xterm-256color`, started on a pty at gzy launch alongside the nvim server. One shell per gzy process.
+  A reader thread drains the pty into a `vt100` parser continuously, including while gzy is suspended in nvim,
+  so the shell never blocks on a full pty buffer and its output is on screen on return. A writer thread feeds
+  it keys, so a program that is not reading its input cannot block gzy.
+- Focus: Tab cycles Unstaged -> Staged -> Log -> Terminal -> Unstaged (Log since the log pane); BackTab
+  reverses. Focusing the terminal
+  only highlights it: gzy keys (`q`, `e`, `r`, Ctrl-c, Tab) still act, `e` on the file last selected in a
+  list. Enter on the focused terminal enters input mode.
+- Input mode: every key goes to the shell, encoded as xterm sends it (Tab, `q`, Ctrl-c, arrows honouring
+  the application cursor mode the program set, Alt as an Esc prefix). Esc Esc within 300ms leaves input
+  mode and sends neither Esc. A single Esc is held until the next key (sent before it) or the 300ms deadline
+  (sent then), so Esc reaches vi-mode shells and TUIs up to 300ms late. crossterm 0.29 parses `ESC ESC` read
+  in one chunk as a single Esc (`event/sys/unix/parse.rs`), so a pair that arrives together (tmux holding
+  the first for its `escape-time`, or gzy busy for a moment) does not leave input mode. Checked live through a
+  nested tmux client with `escape-time 10`: Esc Esc typed 100ms apart leaves; a pair written in one go is one
+  Esc, sent at its deadline, and the next Esc Esc leaves. Leaving input mode refreshes status
+  and diff, as `r` does. The status line shows `TERMINAL - Esc Esc to leave` while in input mode, and the
+  cursor is drawn in the pane only then.
+- Redraw: the event loop stops blocking on `event::read` and polls crossterm with a 16ms timeout, drawing
+  after any crossterm event (keys and resizes) and when the pty produced output since the last draw. It
+  stays on the main thread: a background stdin reader would steal keys from the nvim client that inherits
+  the TTY.
+- Resize: on each draw where the pane's inner size changed, the pty and the parser are resized to it (at least
+  2 columns by 1 row, the smallest vt100 handles), so the shell gets SIGWINCH.
+- Shell exit: the pane shows `shell exited (<status>) - Enter to restart`, where status is `code <n>` or the
+  signal's name, input mode ends, and Enter starts a new shell at the pane's size. A shell that fails to start
+  shows `no shell: <reason> - Enter to retry`. gzy itself keeps running.
+- Quit: gzy kills the shell and reaps it. On panic or a signal, the closing pty master hangs the shell up.
+  Checked live on macOS: after `kill -9` of gzy, neither the shell nor a `sleep 300` running in it survive.
+- Not doing in this slice: scrollback viewing, mouse, bracketed paste (a paste arrives as keystrokes), a
+  prompt on quit when a job is still running in the shell.
+
+**Log pane**
+- Layout: a third list in the left column under Staged; the three lists share the column's height equally.
+  Tab cycles Unstaged -> Staged -> Log -> Terminal -> Unstaged; BackTab reverses.
+- Commits: the history of `HEAD` in `git log` order, one row each: abbreviated hash, then subject. Read with
+  `git log -z` and a NUL-separated `--format` (full hash, abbreviated hash, subject), 200 at a time
+  (`--skip`). The first page resolves `HEAD` to a full commit id and every later page walks from that id, so
+  a commit or branch switch between pages cannot duplicate, skip or mix rows. The next page loads when the
+  selection comes within a screen of the last loaded row. A repo with no commits shows `no commits yet`.
+- Refresh: whenever the status refreshes (`r`, a return from nvim, leaving terminal input mode), the log is
+  read again from the current `HEAD`, as many pages as were loaded, and one more if the selected commit is
+  not among them. The selected commit stays selected by full hash; when it is no longer among them (a reset
+  or branch switch), the top row is selected and an open commit's files are closed back to the log.
+- Enter on a commit replaces the list with that commit's changed files (title: abbreviated hash and subject),
+  each with its status letter as in the other lists (renames `old -> new`). Esc returns to the log with the
+  commit still selected. The files and diffs compare the commit with its first parent (a merge shows what it
+  brought into the branch); a root commit compares with the empty tree, whose id comes from
+  `git hash-object -t tree /dev/null` so SHA-256 repos work. Files:
+  `git diff-tree -r -z -M --name-status <parent> <commit>`. A file's diff:
+  `git diff -M <parent> <commit> -- <paths>` with the same format-pinning flags as the other diffs
+  (`DIFF_FLAGS`: no colour, external or textconv drivers, short submodules, fixed context), both paths for a
+  rename and the selected file's section picked out as `FileDiff::parse_rename` does (a pathspec also matches
+  a directory's contents, so `a` can bring in `a/c`). It is shown and navigated in the diff pane exactly as
+  the other lists' diffs (hunk keys, scrolling). Highlighting, once T13 lands, takes old from the parent and
+  new from the commit.
+- `e` on a commit file opens the worktree file as `e` does elsewhere (refused when the worktree no longer has
+  it). When the diff has a hunk (binary, mode-only, empty and pure-rename changes have none), gzy then puts
+  the cursor on the first line of the selected hunk's target in the commit, clamped to the buffer's last
+  line; the file may have changed since the commit, so the line is where it was then. This is the one `e`
+  that sets a cursor. Back from nvim, the same commit file and hunk stay selected; nothing is remapped, as
+  the commit's diff cannot change. `e` on a commit row says `Enter to list the commit's files`.
+- Read-only: staging keys do nothing in the log or a commit's files.
+- A failing git command shows its error in the diff pane (for a file) or in place of the list (for the log or
+  a commit's files), never a crash.
+
 ## Tech Stack
 
 - Rust 2024 edition, stable toolchain.
@@ -108,7 +234,9 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 - nvim-rs 0.10, tokio feature (msgpack-RPC over the embedded child's stdio).
 - rootcause 0.13 (errors).
 - Tests: proptest 1, insta 1 (snapshots of rendered TUI buffers only).
-- Latency harness dev-dependencies: portable-pty, vt100 (vetted when added).
+- Terminal pane: portable-pty 0.9, vt100 0.16 (the version tui-term renders), tui-term 0.3 (ratatui widget
+  over a `vt100::Screen`). Each vetted when added. Also used by the latency harness. Key encoding to xterm
+  sequences is hand-rolled: none of these crates encodes input.
 - External: `git` >= 2.15 (porcelain v2 `-z`, and `GIT_OPTIONAL_LOCKS` so status never takes `index.lock`;
   checked at startup), `nvim` >= 0.11.
 - Licence: MIT OR Apache-2.0.
@@ -138,11 +266,13 @@ src/switch.rs          -> gzy <-> nvim handover (terminal restore, remote-ui spa
 src/git/mod.rs         -> Repo (git CLI wrapper)
 src/git/status.rs      -> porcelain v2 parsing
 src/git/diff.rs        -> unified diff parsing: FileDiff, Hunk, DiffLine
+src/git/log.rs         -> commit log pages and a commit's changed files
 src/git/patch.rs       -> patch generation for hunk/line (un)staging
 src/nvim/mod.rs        -> Server lifecycle and RPC handle
 src/nvim/highlight.rs  -> span requests and caching
 src/nvim/gzy.lua       -> Lua run inside the server (keymap, quit override, highlight)
-src/ui/                -> status list, diff view, status line widgets
+src/terminal.rs        -> shell on a pty, reader thread, vt100 parser, key encoding
+src/ui/                -> status list, diff view, terminal pane, status line widgets
 tests/                 -> integration tests (temp git repos, headless nvim)
 specs/gzy_laws.md      -> laws referenced by property tests
 docs/ideas/gzy.md      -> idea one-pager
@@ -223,6 +353,11 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
   DiffAdd/DiffDelete background with syntax foregrounds and attributes unchanged. Also: `e` places no
   cursor; the return keymap exists after `VimEnter`; the quit override detaches rather than exits; quitting
   gzy with a modified buffer prompts instead of stopping the server.
+- **Terminal pane**: unit tests for the focus cycle, input-mode routing (gzy keys inert in input mode, Esc
+  Esc leaves, a held Esc is sent before the next key or at its deadline, with time passed in rather than
+  slept) and key encoding against xterm's documented sequences. Integration tests on a real pty running
+  `/bin/sh`: output appears on the parsed screen without a key press; a resize is seen by `stty size`; an
+  exited shell is reported and restarts; output written while nothing draws is on screen afterwards.
 - **Manual, per release**: switch timing in Ghostty, kitty and iTerm2 with a real config, recorded in the
   PR.
 - No tests that restate the implementation or assert library behaviour. Snapshot tests only for rendered
@@ -264,6 +399,29 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
    it prompts first. On panic, SIGTERM or SIGKILL, no process or socket is left behind either.
 7. On the last return, nvim's cursor line maps to the hunk containing it, or to the nearest hunk when the
    line is outside all hunks.
+8. Terminal pane, walked through live in tmux:
+   - Tab from Log focuses the terminal; Tab again focuses Unstaged. Focused but not in input mode, `q`
+     and `e` act as gzy keys.
+   - After Enter, `q`, Tab, Ctrl-c and a single Esc reach the shell; Esc Esc returns to gzy keys and the
+     status shows a file created from the shell.
+   - `sleep 1; echo done` shows `done` with no key pressed.
+   - `cd` in the shell and a running `sleep 30` survive an `e` round trip; output written while in nvim is
+     visible on return.
+   - Resizing the terminal changes what `tput cols` reports in the shell.
+   - `exit` shows the exit message, and Enter starts a new shell.
+   - Quitting gzy, normally or by SIGKILL, leaves no shell process.
+   - Criterion 2 still holds with the shell running. Checked black-box in tmux 3.8 only (send `e` or `\gg`,
+     poll `capture-pane`, so about 12ms of tmux overhead is included), 20 warm switches, `--clean` nvim:
+     median to nvim / back 59/79ms with the shell exited, 50/77ms idle, 50/73ms printing every 50ms.
+9. Log pane, by tests against temp repos with real `git`, then walked through live:
+   - The log lists `HEAD`'s commits in `git log` order; scrolling past 200 loads the next page with no
+     duplicate or missing commit; an empty repo shows `no commits yet`.
+   - A commit made in the terminal pane appears at the top after leaving input mode, with the previously
+     selected commit still selected.
+   - Enter on a root commit, a rename, a deletion and a merge lists the files `git show --first-parent`
+     (`-m` for the merge) lists for it, and each file's diff matches its patch hunk for hunk.
+   - `e` on a hunk in a commit file opens nvim on that file at the hunk's line; returning selects the same
+     commit file and hunk. Esc returns to the log on the same commit.
 
 ## Decisions (2026-11-14)
 
@@ -274,6 +432,11 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
 - Launched from inside nvim, v1 starts its own server; duplicate LSP servers are accepted for v1.
 - `portable-pty` and `vt100` are approved as dev-dependencies for the latency harness, subject to vetting
   when added.
+- 2026-11-16, terminal pane: bottom strip, shell started at launch, Esc Esc leaves input mode;
+  `portable-pty`, `vt100` and `tui-term` approved as runtime dependencies, subject to vetting.
+- 2026-11-17, log pane: a third left-column list in the Tab cycle; `HEAD` only, paged; Enter lists the
+  commit's files (lazygit-style) rather than stacking every file's diff; `e` opens the worktree file at the
+  hunk's line in the commit.
 
 ## Open Questions
 
@@ -283,3 +446,9 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
    that answers terminal queries brings it to about 80ms each way, so the 1s was query timeouts. Real
    terminals are still unmeasured (T1); if the target is unreachable, embedding nvim's grid (Not Doing in
    the one-pager) comes back.
+3. Terminal pane: is holding a single Esc for up to 300ms acceptable in your shell (zsh vi-mode would feel
+   it), or should a single Esc go through at once, accepting that the first of an Esc Esc pair also reaches
+   the shell? And if tmux turns a quick Esc Esc into one read, is a second leave key (Ctrl-g) acceptable, or
+   should the pair become Ctrl-g alone?
+4. Terminal pane: the 16ms poll wakes gzy about 60 times a second while idle. Acceptable, or should the
+   tick slow down when nothing has happened for a while?

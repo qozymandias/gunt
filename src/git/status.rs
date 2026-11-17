@@ -159,7 +159,7 @@ impl Status {
             .map_err(|fields: Vec<_>| report!("expected {N} fields, found {}", fields.len()))
     }
 
-    fn path(bytes: &[u8]) -> PathBuf {
+    pub(super) fn path(bytes: &[u8]) -> PathBuf {
         PathBuf::from(OsStr::from_bytes(bytes))
     }
 }
@@ -181,7 +181,7 @@ impl Change {
     }
 
     /// One side of an XY code; `None` for `.` (unchanged on that side).
-    fn from_code(code: u8, from: Option<&[u8]>) -> rootcause::Result<Option<Self>> {
+    pub(super) fn from_code(code: u8, from: Option<&[u8]>) -> rootcause::Result<Option<Self>> {
         let original = || {
             from.map(Status::path)
                 .ok_or_else(|| report!("rename or copy without its original path").into_dynamic())

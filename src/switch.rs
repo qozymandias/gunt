@@ -1,13 +1,7 @@
 //! The handover between gzy and nvim: `e` picks the file nvim should open, the terminal goes to `nvim --remote-ui`
 //! until its UI detaches, and gzy then selects the hunk under nvim's cursor.
 
-use std::{
-    io::stdout,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
-};
+use std::{io::stdout, os::unix::ffi::OsStrExt, path::Path, process::Command, time::Duration};
 
 use ratatui::{
     DefaultTerminal,
@@ -19,9 +13,9 @@ use ratatui::{
 use rootcause::prelude::*;
 
 use crate::{
-    app::{App, Flow},
+    app::{App, Flow, Focus},
     git::diff::{FileDiff, Side},
-    nvim::{Attach, Buffer, Cursor, Revival},
+    nvim::{Attach, Buffer, Cursor, Edit, Revival},
     ui::sanitise,
 };
 
@@ -29,9 +23,23 @@ use crate::{
 const STARTUP_LIMIT: Duration = Duration::from_secs(30);
 
 impl App {
-    /// `e`: nvim with the selected file open, as `nvim <file>` opens it.
+    /// `e`: nvim with the selected file open, as `nvim <file>` opens it. A commit's file opens at the selected
+    /// hunk, at its line in that commit.
     pub(crate) fn edit(&mut self) -> Flow {
-        let Some(entry) = self.selected() else {
+        let (entry, line) = match (self.focus, &self.log.files) {
+            (Focus::Status(_), _) => (self.selected(), None),
+            (Focus::Log, Some(_)) => (
+                self.commit_file(),
+                self.hunks()
+                    .get(self.hunk)
+                    .map(|hunk| *hunk.target().start()),
+            ),
+            (Focus::Log, None) => {
+                self.message = Some("Enter to list the commit's files".to_owned());
+                return Flow::Continue;
+            }
+        };
+        let Some(entry) = entry else {
             return Flow::Continue;
         };
         let path = self.repo.root().join(&entry.path);
@@ -41,7 +49,7 @@ impl App {
             self.message = Some(format!("{name} is deleted - nothing to edit"));
             return Flow::Continue;
         }
-        Flow::Switch(Some(path))
+        Flow::Switch(Some(Edit { path, line }))
     }
 
     /// Hands the terminal to nvim until its UI detaches, then resumes at nvim's cursor. nvim failing is shown
@@ -49,9 +57,9 @@ impl App {
     pub(crate) fn switch(
         &mut self,
         terminal: &mut DefaultTerminal,
-        path: Option<PathBuf>,
+        edit: Option<Edit>,
     ) -> rootcause::Result<()> {
-        let attach = match self.prepare_switch(terminal, path.as_deref()) {
+        let attach = match self.prepare_switch(terminal, edit.as_ref()) {
             Ok(attach) => attach,
             Err(report) => {
                 self.message = Some(report.format_current_context().to_string());
@@ -93,7 +101,7 @@ impl App {
     fn prepare_switch(
         &mut self,
         terminal: &mut DefaultTerminal,
-        path: Option<&Path>,
+        edit: Option<&Edit>,
     ) -> rootcause::Result<Attach> {
         let revival = self.server.revive()?;
         if !self.server.started() {
@@ -102,7 +110,7 @@ impl App {
             self.message = None;
             self.server.wait_started(STARTUP_LIMIT)?;
         }
-        let mut attach = self.server.prepare_attach(path)?;
+        let mut attach = self.server.prepare_attach(edit)?;
         if revival == Revival::Restarted {
             attach
                 .notices
@@ -128,7 +136,10 @@ impl App {
         let Some(path) = relative else {
             return;
         };
-        let origin = self.focus;
+        // Only the status lists hold worktree files to find the cursor in.
+        let Focus::Status(origin) = self.focus else {
+            return;
+        };
         let containing = [origin, origin.other()].into_iter().find_map(|side| {
             let located = self.locate(side, path, place.line)?;
             let hunk = located.diff.hunk_containing(located.line?)?;
@@ -150,8 +161,8 @@ impl App {
         let Some((side, index, hunk)) = chosen else {
             return;
         };
-        if self.focus != side || self.list(side).selected() != Some(index) {
-            self.focus = side;
+        if self.focus != Focus::Status(side) || self.list(side).selected() != Some(index) {
+            self.focus = Focus::Status(side);
             self.list_mut(side).select(Some(index));
             self.diff_scroll = 0;
             self.hunk = 0;
@@ -196,6 +207,8 @@ struct Located {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
     use super::*;
@@ -210,6 +223,112 @@ mod tests {
             place: Place { path, line },
             buffer: Buffer::Saved,
         })
+    }
+
+    fn edit_of(repo: &TempRepo, path: &str, line: Option<u32>) -> Edit {
+        Edit {
+            path: repo.path().join(path),
+            line,
+        }
+    }
+
+    /// 20 numbered lines in f.txt, committed; then a commit changing lines 2 and 17 and adding g.txt, opened in the
+    /// focused log.
+    fn open_commit(repo: &TempRepo) -> App {
+        let lines = (1..=20).map(|n| format!("{n}\n")).collect::<String>();
+        repo.write("f.txt", &lines);
+        repo.commit_all();
+        repo.write(
+            "f.txt",
+            lines
+                .replace("\n2\n", "\ntwo\n")
+                .replace("17\n", "seventeen\n"),
+        );
+        repo.write("g.txt", "g\n");
+        repo.commit_all();
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        press(&mut app, KeyCode::Enter);
+        app
+    }
+
+    #[test]
+    fn e_on_a_commit_file_opens_it_at_the_selected_hunks_first_target_line() {
+        let repo = TempRepo::new();
+        let mut app = open_commit(&repo);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+
+        let flow = press(&mut app, KeyCode::Char('e'));
+
+        assert_eq!(flow, Flow::Switch(Some(edit_of(&repo, "f.txt", Some(17)))));
+    }
+
+    #[test]
+    fn e_on_a_commit_file_without_hunks_opens_it_as_nvim_left_it() {
+        let repo = TempRepo::new();
+        repo.write("run.sh", "echo\n");
+        repo.commit_all();
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(repo.path().join("run.sh"), executable).unwrap();
+        repo.commit_all();
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        press(&mut app, KeyCode::Enter);
+
+        let flow = press(&mut app, KeyCode::Char('e'));
+
+        assert_eq!(flow, Flow::Switch(Some(edit_of(&repo, "run.sh", None))));
+    }
+
+    #[test]
+    fn e_on_a_commit_file_gone_from_the_worktree_is_refused() {
+        let repo = TempRepo::new();
+        let mut app = open_commit(&repo);
+        std::fs::remove_file(repo.path().join("g.txt")).unwrap();
+        press(&mut app, KeyCode::Char('j'));
+
+        let flow = press(&mut app, KeyCode::Char('e'));
+
+        assert_eq!(
+            (flow, app.message.as_deref()),
+            (Flow::Continue, Some("g.txt is deleted - nothing to edit"))
+        );
+    }
+
+    #[test]
+    fn e_on_a_commit_says_to_list_its_files_first() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        repo.commit_all();
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+
+        let flow = press(&mut app, KeyCode::Char('e'));
+
+        assert_eq!(
+            (flow, app.message.as_deref()),
+            (Flow::Continue, Some("Enter to list the commit's files"))
+        );
+    }
+
+    #[test]
+    fn returning_from_a_commit_file_keeps_it_and_its_hunk_wherever_nvims_cursor_is() {
+        let repo = TempRepo::new();
+        let mut app = open_commit(&repo);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+
+        app.resume(saved(repo.path().join("f.txt"), 2));
+
+        assert_eq!(
+            (
+                app.focus,
+                app.commit_file().map(|entry| entry.path.clone()),
+                app.hunk
+            ),
+            (Focus::Log, Some("f.txt".into()), 1)
+        );
     }
 
     /// 20 numbered lines, committed, then lines 2 and 17 changed in the worktree: two hunks, targets 2 and 17.
@@ -236,7 +355,7 @@ mod tests {
 
         let flow = press(&mut app, KeyCode::Char('e'));
 
-        assert_eq!(flow, Flow::Switch(Some(repo.path().join("g.txt"))));
+        assert_eq!(flow, Flow::Switch(Some(edit_of(&repo, "g.txt", None))));
     }
 
     #[test]
@@ -398,7 +517,7 @@ mod tests {
         // Index line 20; unmapped, line 30 is nearer the second staged hunk.
         app.resume(saved(repo.path().join("f.txt"), 30));
 
-        assert_eq!((app.focus, app.hunk), (Side::Staged, 0));
+        assert_eq!((app.focus, app.hunk), (Focus::Status(Side::Staged), 0));
     }
 
     #[test]
@@ -416,7 +535,7 @@ mod tests {
                 app.hunk,
                 app.selected().map(|entry| entry.path.clone())
             ),
-            (Side::Unstaged, 0, Some("f.txt".into()))
+            (Focus::Status(Side::Unstaged), 0, Some("f.txt".into()))
         );
     }
 
@@ -450,7 +569,7 @@ mod tests {
 
         app.resume(saved(repo.path().join("f.txt"), 1));
 
-        assert_eq!((app.focus, app.hunk), (Side::Unstaged, 0));
+        assert_eq!((app.focus, app.hunk), (Focus::Status(Side::Unstaged), 0));
     }
 
     #[test]
@@ -470,7 +589,7 @@ mod tests {
                 app.selected().map(|entry| entry.path.clone()),
                 matches!(app.diff, Some(Err(_)))
             ),
-            (Side::Unstaged, Some("f.txt".into()), true)
+            (Focus::Status(Side::Unstaged), Some("f.txt".into()), true)
         );
     }
 

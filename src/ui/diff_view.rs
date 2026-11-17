@@ -12,7 +12,7 @@ use ratatui::{
 
 use super::sanitise;
 use crate::{
-    app::{App, Pane},
+    app::{App, Focus, Pane},
     git::{
         diff::{Content, DiffLine, FileDiff, Hunk, LineKind, Newline},
         status::Change,
@@ -21,19 +21,21 @@ use crate::{
 
 impl App {
     pub(super) fn render_diff(&mut self, frame: &mut Frame, area: Rect) {
-        let title = self.selected().map_or_else(
+        let selected = match self.focus {
+            Focus::Status(side) => self.selected().map(|entry| (side.name(), entry)),
+            Focus::Log => self
+                .log
+                .files
+                .as_ref()
+                .and_then(|files| Some((files.commit.short.as_str(), files.selected()?))),
+        };
+        let title = selected.map_or_else(
             || " Diff ".to_owned(),
-            |entry| {
-                format!(
-                    " {}: {} ",
-                    self.focus.name(),
-                    sanitise(entry.path.as_os_str().as_bytes())
-                )
-            },
+            |(label, entry)| format!(" {label}: {} ", sanitise(entry.path.as_os_str().as_bytes())),
         );
         let (border, selected) = match self.pane {
             Pane::Diff => (Style::new().cyan(), Style::new().cyan().reversed()),
-            Pane::Files => (Style::new(), Style::new().cyan().bold()),
+            Pane::Files | Pane::Terminal(_) => (Style::new(), Style::new().cyan().bold()),
         };
         let rows = match &self.diff {
             None => vec![],

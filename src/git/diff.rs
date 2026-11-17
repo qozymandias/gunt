@@ -6,7 +6,10 @@ use std::{
 
 use rootcause::prelude::*;
 
-use super::{CommandExt, Repo};
+use super::{
+    CommandExt, Repo,
+    status::{Change, Entry},
+};
 
 /// Which pair of snapshots a diff compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,10 +92,11 @@ pub enum Newline {
 }
 
 /// Flags that pin the output format against user config: colour, external and textconv drivers, submodule logs,
-/// and context or hunk-merging settings would otherwise change what is parsed. Rename pairing is set per call by
-/// `Renames`. Intent-to-add paths are shown as new files, as status shows them; git 2.19 made that the default,
-/// and before it the empty index entry stopped a renamed intent-to-add path pairing with its origin.
-const DIFF_FLAGS: [&str; 7] = [
+/// context or hunk-merging settings, and the `a/` and `b/` prefixes sections are matched by would otherwise change
+/// what is parsed. Rename pairing is set per call by `Renames`. Intent-to-add paths are shown as new files, as
+/// status shows them; git 2.19 made that the default, and before it the empty index entry stopped a renamed
+/// intent-to-add path pairing with its origin.
+const DIFF_FLAGS: [&str; 9] = [
     "--no-color",
     "--no-ext-diff",
     "--no-textconv",
@@ -100,6 +104,8 @@ const DIFF_FLAGS: [&str; 7] = [
     "-U3",
     "--inter-hunk-context=0",
     "--ita-invisible-in-index",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
 ];
 
 /// Whether git pairs a deleted and an added path as a rename, overriding `diff.renames`.
@@ -131,6 +137,30 @@ impl Repo {
         let output = self.diff_output(&[from, path], side, Renames::Find)?;
         FileDiff::parse_rename(&output, from, path)
             .attach_with(|| format!("{} -> {}", from.display(), path.display()))
+    }
+
+    /// `entry`'s diff in the commit `commit` against `base`, as `Repo::changes` listed it.
+    pub fn commit_diff(
+        &self,
+        base: &str,
+        commit: &str,
+        entry: &Entry,
+    ) -> rootcause::Result<FileDiff> {
+        let (renames, from) = match &entry.change {
+            Change::Renamed { from } => (Renames::Find, Some(from.as_path())),
+            _ => (Renames::Off, None),
+        };
+        let output = self
+            .diff_command(renames)
+            .args([base, commit, "--"])
+            .args(from)
+            .arg(&entry.path)
+            .run(&[0])?;
+        match from {
+            Some(from) => FileDiff::parse_rename(&output, from, &entry.path),
+            None => FileDiff::parse_path(&output, &entry.path),
+        }
+        .attach_with(|| entry.path.display().to_string())
     }
 
     fn diff_output(
@@ -231,6 +261,30 @@ impl FileDiff {
     /// Parses the section of `git diff --find-renames -- from to` output that renames `from` to `to`. A pathspec
     /// also matches everything under a directory, so when `from` is now a directory its files are printed too.
     fn parse_rename(output: &[u8], from: &Path, to: &Path) -> rootcause::Result<Self> {
+        let section = Self::sections(output)
+            .into_iter()
+            .find(|section| Self::renames(section, from, to));
+        match section {
+            Some(section) => Self::parse(section),
+            None => bail!("git diff does not show this rename"),
+        }
+    }
+
+    /// Parses `path`'s own sections of `git diff --no-renames -- path` output, leaving out the files under a
+    /// directory of the same name that the pathspec also matches.
+    fn parse_path(output: &[u8], path: &Path) -> rootcause::Result<Self> {
+        let sections = Self::sections(output)
+            .into_iter()
+            .filter(|section| Self::names(section, path))
+            .collect::<Vec<_>>();
+        if sections.is_empty() {
+            bail!("git diff does not show this file");
+        }
+        Self::parse(&sections.concat())
+    }
+
+    /// `git diff` output split before each `diff ` line.
+    fn sections(output: &[u8]) -> Vec<&[u8]> {
         // Hunk lines all start with a prefix character, so a line starting `diff ` always opens a section.
         let starts = output
             .split_inclusive(|byte| *byte == b'\n')
@@ -243,14 +297,31 @@ impl FileDiff {
             .map(|(start, _)| start)
             .chain([output.len()])
             .collect::<Vec<_>>();
-        let section = starts
+        starts
             .windows(2)
             .map(|pair| &output[pair[0]..pair[1]])
-            .find(|section| Self::renames(section, from, to));
-        match section {
-            Some(section) => Self::parse(section),
-            None => bail!("git diff does not show this rename"),
-        }
+            .collect()
+    }
+
+    /// Whether `section` opens `diff --git a/<path> b/<path>`. Both names are quoted alike, as they differ only
+    /// in their prefix, so the line splits at its middle space.
+    fn names(section: &[u8], path: &Path) -> bool {
+        let line = section
+            .split(|byte| *byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        let Some(names) = line.strip_prefix(b"diff --git ") else {
+            return false;
+        };
+        let half = names.len() / 2;
+        let names_path = |prefix: &[u8], name: &[u8]| {
+            Self::unquote(name)
+                .is_some_and(|name| name.strip_prefix(prefix) == Some(path.as_os_str().as_bytes()))
+        };
+        names.len() % 2 == 1
+            && names[half] == b' '
+            && names_path(b"a/", &names[..half])
+            && names_path(b"b/", &names[half + 1..])
     }
 
     fn renames(section: &[u8], from: &Path, to: &Path) -> bool {
@@ -580,6 +651,56 @@ mod tests {
             .iter()
             .map(|hunk| hunk.target().clone())
             .collect()
+    }
+
+    #[test]
+    fn each_commit_file_diff_shows_that_file_alone_beside_a_directory_of_the_same_name() {
+        let repo = TempRepo::new();
+        // Section headers are matched with git's default prefixes, which this would drop.
+        repo.git(["config", "diff.noprefix", "true"]);
+        repo.write("a", "1\n2\n3\n4\n5\n");
+        repo.write("d", "x\n");
+        repo.commit_all();
+        repo.git(["mv", "a", "b"]);
+        repo.write("b", "1\n2\nTHREE\n4\n5\n");
+        repo.git(["rm", "-q", "d"]);
+        repo.write("a/c", "c\n");
+        repo.write("d/e", "e\n");
+        repo.commit_all();
+        let git = repo.repo();
+
+        let mut diffs = ["HEAD~1", "HEAD"]
+            .into_iter()
+            .flat_map(|commit| {
+                let changes = git.changes(commit).unwrap();
+                let diffs = changes.files.iter().map(|entry| {
+                    let diff = git.commit_diff(&changes.base, commit, entry).unwrap();
+                    let lines = diff.hunks().iter().flat_map(Hunk::lines).map(|line| {
+                        let kind = match line.kind {
+                            LineKind::Context => '=',
+                            LineKind::Added => '+',
+                            LineKind::Removed => '-',
+                        };
+                        format!(" {kind}{}", String::from_utf8_lossy(&line.content))
+                    });
+                    format!("{}:{}", entry.path.display(), lines.collect::<String>())
+                });
+                diffs.collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        diffs.sort();
+
+        assert_eq!(
+            diffs,
+            [
+                "a/c: +c",
+                "a: +1 +2 +3 +4 +5",
+                "b: =1 =2 -3 +THREE =4 =5",
+                "d/e: +e",
+                "d: +x",
+                "d: -x",
+            ]
+        );
     }
 
     #[test]

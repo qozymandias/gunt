@@ -3,9 +3,10 @@
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
+    io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -14,6 +15,7 @@ use crate::{
     git::Repo,
     nvim::{Config, Server},
 };
+use portable_pty::CommandBuilder;
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
@@ -79,7 +81,8 @@ impl TempRepo {
     /// An app on this repository, with an nvim server that loads no config.
     pub fn app(&self) -> App {
         let server = Server::start(self.path(), Config::Clean).unwrap();
-        App::new(self.repo(), server).unwrap()
+        // `cat` rather than a shell: no prompt or rc files, so screens are the same everywhere.
+        App::new(self.repo(), server, CommandBuilder::new("cat")).unwrap()
     }
 
     pub fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
@@ -151,6 +154,9 @@ impl TempRepo {
             .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            // Fixed dates give fixed commit ids, which snapshots of the log show.
+            .env("GIT_AUTHOR_DATE", COMMIT_DATE)
+            .env("GIT_COMMITTER_DATE", COMMIT_DATE)
             .output()
             .unwrap();
         assert!(
@@ -160,4 +166,40 @@ impl TempRepo {
         );
         output.stdout
     }
+
+    /// Makes `count` empty commits with subjects `c1` to `c<count>` in one process. Expects a branch with no
+    /// commits yet.
+    pub fn empty_commits(&self, count: usize) {
+        let branch = String::from_utf8(self.git(["symbolic-ref", "HEAD"])).unwrap();
+        let stream = (1..=count)
+            .map(|n| {
+                format!(
+                    "commit {}\ncommitter gzy test <test@gzy.invalid> {COMMIT_DATE}\ndata <<END\nc{n}\nEND\n\n",
+                    branch.trim_end()
+                )
+            })
+            .collect::<String>();
+        let mut fast_import = Command::new("git")
+            .arg("-C")
+            .arg(self.path())
+            .args(["fast-import", "--quiet"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        fast_import
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+        assert!(
+            fast_import.wait().unwrap().success(),
+            "git fast-import failed"
+        );
+    }
 }
+
+/// Every test commit's author and committer date, in the raw form both `GIT_*_DATE` and fast-import take.
+const COMMIT_DATE: &str = "1767225600 +0000";

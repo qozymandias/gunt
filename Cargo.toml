@@ -7,9 +7,12 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 crossterm = "0.29"
 nvim-rs = { version = "0.10", features = ["use_tokio"] }
+portable-pty = "0.9.0"
 ratatui = "0.30"
-rootcause = "0.13"
+rootcause = { version = "0.13", features = ["compat-anyhow1"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "signal", "sync", "time"] }
+tui-term = "0.3.4"
+vt100 = "0.16.2"
 
 [dev-dependencies]
 insta = "1"

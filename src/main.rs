@@ -4,6 +4,7 @@ use gzy::{
     app::App,
     git::Repo,
     nvim::{Config, Server},
+    terminal::Shell,
 };
 
 fn main() -> ExitCode {
@@ -19,7 +20,8 @@ fn main() -> ExitCode {
     let result = Repo::discover(&path)
         .and_then(|repo| {
             let server = Server::start(repo.root(), Config::from_env())?;
-            App::new(repo, server)
+            let shell = Shell::login(repo.root());
+            App::new(repo, server, shell)
         })
         .and_then(|mut app| ratatui::run(|terminal| app.run(terminal)));
     match result {

@@ -17,11 +17,17 @@ use rootcause::prelude::*;
 use tokio::{
     process::{Child, ChildStdin},
     runtime::Runtime,
-    sync::Notify,
+    sync::{Notify, watch},
     task::JoinHandle,
 };
 
 use crate::version::Version;
+
+mod highlight;
+mod lsp;
+
+pub use highlight::{Highlight, Rgb, Span, Style};
+pub use lsp::{ClientState, LspClient, Task};
 
 const MINIMUM: Version = Version(0, 11);
 /// How long any request may take. nvim answers nothing while it waits on a prompt, such as a swap file warning.
@@ -54,6 +60,15 @@ pub struct Cursor {
 pub enum Buffer {
     Saved,
     Unsaved,
+}
+
+/// A file for nvim to open as the UI attaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    /// Absolute.
+    pub path: PathBuf,
+    /// 1-based line for the cursor, clamped to the buffer; `None` keeps the cursor nvim remembers for the file.
+    pub line: Option<u32>,
 }
 
 /// What a UI needs to attach, and what gzy should tell the user about getting there.
@@ -115,6 +130,9 @@ struct Session {
     startup: Startup,
     /// Whether the return keymap and quit override are installed.
     set_up: bool,
+    /// Whether `warm` has been asked of this nvim.
+    warmed: bool,
+    lsp: watch::Receiver<LspReport>,
 }
 
 /// Loading gzy's Lua helpers and waiting for nvim's VimEnter.
@@ -133,19 +151,29 @@ enum Stop {
     Close,
 }
 
+/// The LSP clients nvim last reported, or why its report could not be read.
+type LspReport = Result<Vec<LspClient>, String>;
+
 /// Receives nvim's notifications.
 #[derive(Clone)]
 struct Events {
     entered: Arc<Notify>,
+    lsp: watch::Sender<LspReport>,
 }
 
 impl Handler for Events {
     type Writer = Compat<ChildStdin>;
 
-    async fn handle_notify(&self, name: String, _args: Vec<Value>, _nvim: Nvim) {
-        if name == "gzy_entered" {
+    async fn handle_notify(&self, name: String, args: Vec<Value>, _nvim: Nvim) {
+        match name.as_str() {
             // Stores a permit when nobody waits yet, so a notification that arrives first is not lost.
-            self.entered.notify_one();
+            "gzy_entered" => self.entered.notify_one(),
+            "gzy_lsp" => {
+                let report = LspClient::list(&args)
+                    .map_err(|report| report.format_current_context().to_string());
+                self.lsp.send_modify(|lsp| *lsp = report);
+            }
+            _ => {}
         }
     }
 }
@@ -233,8 +261,8 @@ impl Server {
     }
 
     /// Gets a started nvim ready for a UI: on the first call, maps `<leader>gg` to `:detach` and installs the
-    /// quit override; then arranges for the attaching UI to open `path`, as `:edit` would.
-    pub fn prepare_attach(&mut self, path: Option<&Path>) -> rootcause::Result<Attach> {
+    /// quit override; then arranges for the attaching UI to open `edit`'s file, as `:edit` would.
+    pub fn prepare_attach(&mut self, edit: Option<&Edit>) -> rootcause::Result<Attach> {
         let mut notices = Vec::new();
         if !self.session.as_ref().is_some_and(|session| session.set_up) {
             let set_up = "return require('gzy').set_up(...)";
@@ -249,10 +277,14 @@ impl Server {
                 session.set_up = true;
             }
         }
-        let path = path.map_or_else(Vec::new, |path| {
-            vec![Value::Binary(path.as_os_str().as_bytes().to_vec())]
+        // Omitted rather than sent as Nil, which reaches Lua as the truthy vim.NIL.
+        let args = edit.map_or_else(Vec::new, |edit| {
+            [Value::Binary(edit.path.as_os_str().as_bytes().to_vec())]
+                .into_iter()
+                .chain(edit.line.map(Value::from))
+                .collect()
         });
-        let name = match self.lua("return require('gzy').prepare_attach(...)", path)? {
+        let name = match self.lua("return require('gzy').prepare_attach(...)", args)? {
             Value::String(name) if !name.as_bytes().is_empty() => name,
             other => {
                 bail!("nvim has no server address for a UI to attach to (v:servername is {other})")
@@ -314,6 +346,34 @@ impl Server {
         if let Some(session) = self.session.take() {
             self.runtime.block_on(session.stop(stop));
         }
+    }
+
+    /// Whether this nvim has started and has not yet been asked to `warm`.
+    pub fn wants_warming(&mut self) -> bool {
+        self.started() && self.session.as_ref().is_some_and(|session| !session.warmed)
+    }
+
+    /// Asks nvim to load, unlisted and unshown, the first file of each filetype among `paths` that loads cleanly,
+    /// so their LSP clients start before any `e`. nvim loads them after answering. Asked once per nvim, even when
+    /// the request fails, so a failure is not retried on every frame.
+    pub fn warm(&mut self, paths: &[PathBuf]) -> rootcause::Result<()> {
+        if let Some(session) = &mut self.session {
+            session.warmed = true;
+        }
+        let paths = paths
+            .iter()
+            .map(|path| Value::Binary(path.as_os_str().as_bytes().to_vec()))
+            .collect();
+        self.lua("require('gzy').warm(...)", vec![Value::Array(paths)])?;
+        Ok(())
+    }
+
+    /// The LSP clients, when they changed since the last call; why not, when nvim's report could not be read.
+    pub fn lsp_update(&mut self) -> Option<LspReport> {
+        // `Ref::has_changed`, not `Receiver::has_changed`: the latter errs once nvim's channel closes, even with a
+        // report still unseen, such as the empty one a revived server starts with.
+        let lsp = self.session.as_mut()?.lsp.borrow_and_update();
+        lsp.has_changed().then(|| lsp.clone())
     }
 
     /// Runs Lua in nvim, where `args` are `...`.
@@ -388,13 +448,21 @@ impl Session {
         let mut command = tokio::process::Command::new("nvim");
         command
             .args(config.args())
+            // Set before the user's config loads, which can then leave `<leader>gg` to gzy. A variable rather than
+            // the environment, which would reach a nested nvim started from a :terminal.
+            .args(["--cmd", "let g:gzy = 1"])
             .args(["--embed", "--headless"])
             .current_dir(root)
             // Startup errors would otherwise land on gzy's screen.
             .stderr(Stdio::null());
         let entered = Arc::new(Notify::new());
+        let (lsp_sender, mut lsp) = watch::channel(Ok(Vec::new()));
+        // Clears the old server's clients on a restart at once, not only when the new one sends its list (which a
+        // failed startup never does).
+        lsp.mark_changed();
         let events = Events {
             entered: entered.clone(),
+            lsp: lsp_sender,
         };
         let (nvim, io, child) = runtime
             .block_on(new_child_cmd(&mut command, events))
@@ -413,7 +481,8 @@ impl Session {
                     .into_iter()
                     .next()
                     .unwrap_or(Value::Nil);
-                nvim.exec_lua("require('gzy').notify_entered(...)", vec![channel])
+                let watch = "local chan = ...; require('gzy').watch_lsp(chan); require('gzy').notify_entered(chan)";
+                nvim.exec_lua(watch, vec![channel])
                     .await
                     .map_err(|err| report!("{err}"))?;
                 entered.notified().await;
@@ -426,6 +495,8 @@ impl Session {
             io,
             startup: Startup::Running(startup),
             set_up: false,
+            warmed: false,
+            lsp,
         })
     }
 
@@ -470,7 +541,77 @@ impl Server {
             .map_err(|err| report!("{err}"))?;
         Ok(())
     }
+
+    /// Starts an in-process LSP client named `fake` on a new file in `dir`, faking its server as nvim's own tests
+    /// do (`test/functional/plugin/lsp/testutil.lua`). Its dispatchers are `_G.fake_lsp`, for sending `$/progress`.
+    pub(crate) fn start_fake_lsp(&mut self, dir: &Path) -> rootcause::Result<()> {
+        let path = dir.join("fake_lsp.txt");
+        std::fs::write(&path, "a\n")?;
+        let start = r"
+            local path = ...
+            vim.cmd.edit(path)
+            vim.lsp.start({ name = 'fake', root_dir = vim.fs.dirname(path), cmd = _G.fake_lsp_cmd })
+        ";
+        self.lua(FAKE_LSP_CMD, Vec::new())?;
+        self.lua(
+            start,
+            vec![Value::Binary(path.as_os_str().as_bytes().to_vec())],
+        )?;
+        Ok(())
+    }
+
+    /// Enables the `fake` LSP client, rooted at `dir`, for buffers of `filetype`, as a user's
+    /// `vim.lsp.enable()` would.
+    pub(crate) fn enable_fake_lsp(&mut self, filetype: &str, dir: &Path) -> rootcause::Result<()> {
+        let enable = r"
+            local filetype, dir = ...
+            vim.lsp.config('fake', { cmd = _G.fake_lsp_cmd, filetypes = { filetype }, root_dir = dir })
+            vim.lsp.enable('fake')
+        ";
+        self.lua(FAKE_LSP_CMD, Vec::new())?;
+        self.lua(
+            enable,
+            vec![
+                filetype.into(),
+                Value::Binary(dir.as_os_str().as_bytes().to_vec()),
+            ],
+        )?;
+        Ok(())
+    }
 }
+
+/// Defines `_G.fake_lsp_cmd`, an LSP client `cmd` that answers in process.
+#[cfg(test)]
+const FAKE_LSP_CMD: &str = r"
+    _G.fake_lsp_cmd = function(dispatchers)
+      _G.fake_lsp = dispatchers
+      local closing, requests = false, 0
+      return {
+        request = function(method, _, callback)
+          requests = requests + 1
+          if method == 'initialize' then
+            callback(nil, { capabilities = {} })
+          elseif method == 'shutdown' then
+            callback(nil, nil)
+          end
+          return true, requests
+        end,
+        notify = function(method)
+          if method == 'exit' then
+            closing = true
+            dispatchers.on_exit(0, 15)
+          end
+          return true
+        end,
+        is_closing = function()
+          return closing
+        end,
+        terminate = function()
+          closing = true
+        end,
+      }
+    end
+";
 
 #[cfg(test)]
 mod tests {
@@ -510,6 +651,462 @@ mod tests {
         path
     }
 
+    fn file(path: &Path) -> Edit {
+        Edit {
+            path: path.to_owned(),
+            line: None,
+        }
+    }
+
+    /// Sends `$/progress` for `token` from the fake LSP server, where `value` is a Lua table constructor.
+    fn send_progress(server: &mut Server, token: &str, value: &str) {
+        let send = format!(
+            "_G.fake_lsp.notification('$/progress', {{ token = '{token}', value = {value} }})"
+        );
+        server.lua(&send, Vec::new()).unwrap();
+    }
+
+    /// Waits up to 5s for `lsp_update` to report `expected`.
+    fn wait_for_lsp(server: &mut Server, expected: &[LspClient]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = None;
+        while last
+            .as_ref()
+            .is_none_or(|clients: &Result<Vec<_>, _>| clients.as_deref() != Ok(expected))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "LSP clients never became {expected:?}, last {last:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            last = server.lsp_update().or(last);
+        }
+    }
+
+    fn fake(state: ClientState) -> LspClient {
+        LspClient {
+            name: "fake".to_owned(),
+            state,
+        }
+    }
+
+    fn working(
+        title: &str,
+        message: Option<&str>,
+        percentage: Option<u32>,
+        others: usize,
+    ) -> LspClient {
+        fake(ClientState::Working(Task {
+            title: title.to_owned(),
+            message: message.map(str::to_owned),
+            percentage,
+            others,
+        }))
+    }
+
+    #[test]
+    fn lsp_progress_is_reported_from_begin_through_its_reports_to_ready() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        server.start_fake_lsp(dir.path()).unwrap();
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+
+        send_progress(
+            &mut server,
+            "t",
+            "{ kind = 'begin', title = 'Indexing', percentage = 0 }",
+        );
+        wait_for_lsp(&mut server, &[working("Indexing", None, Some(0), 0)]);
+        // Servers do send fractions, though the LSP specification says the percentage is an integer.
+        send_progress(
+            &mut server,
+            "t",
+            "{ kind = 'report', message = '1/2', percentage = 49.6 }",
+        );
+        wait_for_lsp(
+            &mut server,
+            &[working("Indexing", Some("1/2"), Some(49), 0)],
+        );
+        send_progress(&mut server, "t", "{ kind = 'report', percentage = 75 }");
+        wait_for_lsp(
+            &mut server,
+            &[working("Indexing", Some("1/2"), Some(75), 0)],
+        );
+        send_progress(&mut server, "t", "{ kind = 'end' }");
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+    }
+
+    #[test]
+    fn a_client_with_several_tasks_shows_the_last_begun_and_counts_the_rest() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        server.start_fake_lsp(dir.path()).unwrap();
+
+        send_progress(&mut server, "a", "{ kind = 'begin', title = 'Indexing' }");
+        send_progress(&mut server, "b", "{ kind = 'begin', title = 'Fetching' }");
+        send_progress(&mut server, "a", "{ kind = 'report', message = 'core' }");
+        wait_for_lsp(&mut server, &[working("Fetching", None, None, 1)]);
+        send_progress(&mut server, "b", "{ kind = 'end' }");
+        wait_for_lsp(&mut server, &[working("Indexing", Some("core"), None, 0)]);
+    }
+
+    #[test]
+    fn a_stopped_lsp_client_is_no_longer_listed() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        server.start_fake_lsp(dir.path()).unwrap();
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+
+        server
+            .lua(
+                "vim.lsp.get_clients({ name = 'fake' })[1]:stop()",
+                Vec::new(),
+            )
+            .unwrap();
+
+        wait_for_lsp(&mut server, &[]);
+    }
+
+    #[test]
+    fn a_client_stopped_after_its_last_buffer_detached_is_no_longer_listed() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        server.start_fake_lsp(dir.path()).unwrap();
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+        let detach = "local client = vim.lsp.get_clients({ name = 'fake' })[1]
+            vim.lsp.buf_detach_client(0, client.id)";
+        server.lua(detach, Vec::new()).unwrap();
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+
+        server
+            .lua(
+                "vim.lsp.get_clients({ name = 'fake' })[1]:stop()",
+                Vec::new(),
+            )
+            .unwrap();
+
+        wait_for_lsp(&mut server, &[]);
+    }
+
+    #[test]
+    fn a_client_that_never_attached_is_no_longer_listed_once_stopped() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        server.start_fake_lsp(dir.path()).unwrap();
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+        let start = "local config = vim.lsp.get_clients({ name = 'fake' })[1].config
+            vim.lsp.start(vim.tbl_extend('force', config, { name = 'unattached' }), { attach = false })";
+        server.lua(start, Vec::new()).unwrap();
+        // Progress from the new client, whose dispatchers replaced the first one's, is what lists it.
+        send_progress(&mut server, "t", "{ kind = 'begin', title = 'Indexing' }");
+        send_progress(&mut server, "t", "{ kind = 'end' }");
+        let unattached = LspClient {
+            name: "unattached".to_owned(),
+            state: ClientState::Ready,
+        };
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready), unattached]);
+
+        server
+            .lua(
+                "vim.lsp.get_clients({ name = 'unattached' })[1]:stop()",
+                Vec::new(),
+            )
+            .unwrap();
+
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+    }
+
+    #[test]
+    fn hooking_a_client_exit_leaves_the_users_on_exit_list_as_it_was() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        server.start_fake_lsp(dir.path()).unwrap();
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+        let start = "local config = vim.lsp.get_clients({ name = 'fake' })[1].config
+            _G.user_on_exit = { function() end }
+            local mine = vim.tbl_extend('force', config, { name = 'mine', on_exit = _G.user_on_exit })
+            vim.lsp.start(mine)";
+        server.lua(start, Vec::new()).unwrap();
+        let mine = LspClient {
+            name: "mine".to_owned(),
+            state: ClientState::Ready,
+        };
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready), mine]);
+
+        let count = server.lua("return #_G.user_on_exit", Vec::new()).unwrap();
+
+        assert_eq!(count.as_u64(), Some(1));
+    }
+
+    /// Waits up to 5s for Lua `code`, given `path`, to return true.
+    fn wait_for_lua(server: &mut Server, code: &str, path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let arg = || vec![Value::Binary(path.as_os_str().as_bytes().to_vec())];
+        while server.lua(code, arg()).unwrap() != Value::Boolean(true) {
+            assert!(Instant::now() < deadline, "never true for {path:?}: {code}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// How nvim holds each of `paths`: `none`, `unloaded`, `loaded` (and unlisted) or `listed`.
+    fn buffer_states(server: &mut Server, paths: &[&Path]) -> Vec<String> {
+        let state = "local path = ...
+            if vim.fn.bufexists(path) == 0 then return 'none' end
+            if vim.fn.bufloaded(path) == 0 then return 'unloaded' end
+            return vim.fn.buflisted(path) == 1 and 'listed' or 'loaded'";
+        paths
+            .iter()
+            .map(|path| {
+                let arg = Value::Binary(path.as_os_str().as_bytes().to_vec());
+                match server.lua(state, vec![arg]).unwrap() {
+                    Value::String(text) => String::from_utf8_lossy(text.as_bytes()).into_owned(),
+                    other => panic!("expected a string, got {other}"),
+                }
+            })
+            .collect()
+    }
+
+    const LOADED: &str = "return vim.fn.bufloaded(...) == 1";
+
+    #[test]
+    fn warming_loads_the_first_readable_file_of_each_filetype_and_starts_its_lsp() {
+        let dir = TempDir::new();
+        let [first, second, other] = ["a.txt", "b.txt", "c.md"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "a\n").unwrap();
+            path
+        });
+        let gone = dir.path().join("gone.txt");
+        let mut server = started_server(dir.path());
+        server.enable_fake_lsp("text", dir.path()).unwrap();
+
+        let paths = [gone.clone(), first.clone(), second.clone(), other.clone()];
+        server.warm(&paths).unwrap();
+
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+        wait_for_lua(&mut server, LOADED, &other);
+        let states = buffer_states(&mut server, &[&gone, &first, &second, &other]);
+        assert_eq!(states, ["none", "loaded", "none", "loaded"]);
+    }
+
+    #[test]
+    fn warming_detects_a_script_by_its_shebang() {
+        let dir = TempDir::new();
+        let script = dir.path().join("build");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        let mut server = started_server(dir.path());
+        server.enable_fake_lsp("sh", dir.path()).unwrap();
+
+        server.warm(std::slice::from_ref(&script)).unwrap();
+
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+    }
+
+    /// Another nvim editing a file, holding its swap file in `swaps` until dropped.
+    struct OtherNvim {
+        child: std::process::Child,
+        swaps: PathBuf,
+    }
+
+    impl OtherNvim {
+        fn editing(dir: &TempDir, path: &Path) -> Self {
+            let swaps = dir.path().join("swaps");
+            std::fs::create_dir(&swaps).unwrap();
+            let child = std::process::Command::new("nvim")
+                .args(["--clean", "--headless", "--cmd"])
+                .arg(format!("set directory={}//", swaps.display()))
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let other = Self { child, swaps };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while std::fs::read_dir(&other.swaps).unwrap().next().is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the other nvim made no swap file"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other
+        }
+
+        /// Turns swap files on in `server`, as without `-n`, beside this nvim's.
+        fn share_swaps(&self, server: &mut Server) {
+            let swap = "vim.o.directory = ... vim.o.updatecount = 200";
+            let directory = format!("{}//", self.swaps.display());
+            server.lua(swap, vec![directory.into()]).unwrap();
+        }
+
+        /// How many swap files there are for files named `name`.
+        fn swap_files(&self, name: &str) -> usize {
+            std::fs::read_dir(&self.swaps)
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(name)
+                })
+                .count()
+        }
+    }
+
+    impl Drop for OtherNvim {
+        fn drop(&mut self) {
+            // Best effort: a test that failed must not leave nvim running.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn warming_leaves_a_file_another_nvim_is_editing_for_e_to_ask_about() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let after = dir.path().join("after.md");
+        std::fs::write(&after, "a\n").unwrap();
+        let other = OtherNvim::editing(&dir, &path);
+        let mut server = started_server(dir.path());
+        other.share_swaps(&mut server);
+
+        server.warm(&[path.clone(), after.clone()]).unwrap();
+
+        // The files are taken in order, so `after` loading means `path` was dealt with.
+        wait_for_lua(&mut server, LOADED, &after);
+        assert_eq!(
+            (
+                buffer_states(&mut server, &[&path]),
+                other.swap_files("five.txt")
+            ),
+            (vec!["unloaded".to_owned()], 1)
+        );
+    }
+
+    #[test]
+    fn warming_leaves_a_file_another_nvim_is_editing_unloaded_when_its_hooks_fail_too() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let after = dir.path().join("after.md");
+        std::fs::write(&after, "a\n").unwrap();
+        let other = OtherNvim::editing(&dir, &path);
+        let mut server = started_server(dir.path());
+        other.share_swaps(&mut server);
+        // The hook changes the buffer before failing, so a plain :bunload would refuse with E89. On BufWinEnter, as
+        // nvim resets 'modified' after BufReadPost.
+        let fail = "vim.notify = function() end
+            vim.api.nvim_create_autocmd('BufWinEnter', { pattern = '*.txt', callback = function(args)
+                vim.api.nvim_buf_set_lines(args.buf, 0, 1, false, { 'changed' })
+                error('no reading') end })";
+        server.lua(fail, Vec::new()).unwrap();
+
+        server.warm(&[path.clone(), after.clone()]).unwrap();
+
+        wait_for_lua(&mut server, LOADED, &after);
+        assert_eq!(buffer_states(&mut server, &[&path]), ["unloaded"]);
+    }
+
+    #[test]
+    fn a_warmed_file_opens_where_a_buf_read_post_autocmd_put_the_cursor() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let mut server = started_server(dir.path());
+        // As configs restoring the last position from the '" mark do, here from a plugin loaded on BufReadPre, so
+        // the BufReadPost autocmd is defined only once the read has begun.
+        let restore =
+            "vim.api.nvim_create_autocmd('BufReadPre', { once = true, callback = function()
+            vim.api.nvim_create_autocmd('BufReadPost', {
+                callback = function() vim.api.nvim_win_set_cursor(0, { 3, 0 }) end })
+            end })";
+        server.lua(restore, Vec::new()).unwrap();
+        server.warm(std::slice::from_ref(&path)).unwrap();
+        wait_for_lua(&mut server, LOADED, &path);
+
+        server.prepare_attach(Some(&file(&path))).unwrap();
+        server.attach_test_ui().unwrap();
+
+        assert_eq!(place_in_file(&mut server).place, Place { path, line: 3 });
+    }
+
+    #[test]
+    fn a_warming_error_waits_for_the_next_ui_and_warming_moves_on() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let after = dir.path().join("after.md");
+        std::fs::write(&after, "a\n").unwrap();
+        let mut server = started_server(dir.path());
+        // Recorded as a notifier plugin would, rather than as a message the test UI could not dismiss.
+        let fail = "_G.notified = {}
+            vim.notify = function(message) table.insert(_G.notified, message) end
+            vim.api.nvim_create_autocmd('BufReadPost', { pattern = '*.txt', callback = function()
+                error('no reading') end })";
+        server.lua(fail, Vec::new()).unwrap();
+        let notified = "local path = ...
+            return vim.iter(_G.notified):any(function(m) return m:find('gzy: warming ' .. path, 1, true) end)";
+
+        server.warm(&[path.clone(), after.clone()]).unwrap();
+        wait_for_lua(&mut server, LOADED, &after);
+        let before_ui = server.lua(
+            notified,
+            vec![Value::Binary(path.as_os_str().as_bytes().to_vec())],
+        );
+        server.prepare_attach(None).unwrap();
+        server.attach_test_ui().unwrap();
+
+        assert_eq!(before_ui.unwrap(), Value::Boolean(false));
+        wait_for_lua(&mut server, notified, &path);
+    }
+
+    #[test]
+    fn a_restarted_server_has_no_lsp_clients() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        server.start_fake_lsp(dir.path()).unwrap();
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+        kill_nvim(&mut server);
+
+        server.revive().unwrap();
+
+        assert_eq!(server.lsp_update(), Some(Ok(Vec::new())));
+    }
+
+    #[test]
+    fn a_restarted_server_that_dies_unread_still_clears_the_lsp_clients() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        server.start_fake_lsp(dir.path()).unwrap();
+        wait_for_lsp(&mut server, &[fake(ClientState::Ready)]);
+        kill_nvim(&mut server);
+        server.revive().unwrap();
+
+        kill_nvim(&mut server);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.session.as_ref().unwrap().lsp.has_changed().is_ok() {
+            assert!(Instant::now() < deadline, "the LSP channel outlived nvim");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(server.lsp_update(), Some(Ok(Vec::new())));
+        assert_eq!(server.lsp_update(), None);
+    }
+
+    fn kill_nvim(server: &mut Server) {
+        let pid = server.pid().unwrap().to_string();
+        std::process::Command::new("kill")
+            .args(["-KILL", &pid])
+            .status()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.alive() {
+            assert!(Instant::now() < deadline, "nvim survived SIGKILL");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn preparing_an_attach_maps_leader_gg_to_detach() {
         let dir = TempDir::new();
@@ -519,6 +1116,31 @@ mod tests {
 
         let rhs = lua_string(&mut server, "return vim.fn.maparg('<leader>gg', 'n')");
         assert_eq!((rhs.as_str(), attach.notices), ("<Cmd>detach<CR>", vec![]));
+    }
+
+    #[test]
+    fn quitting_the_last_window_lets_the_users_autocmds_see_it_close() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let mut server = started_server(dir.path());
+        // As plugins that float a window beside each window (a minimap, say) do, to close it along with it.
+        let record = "_G.gzy_closed = {} vim.api.nvim_create_autocmd('WinClosed', { callback = function(args)
+            table.insert(_G.gzy_closed, args.match) end })";
+        server.lua(record, Vec::new()).unwrap();
+        server.prepare_attach(Some(&file(&path))).unwrap();
+        server.attach_test_ui().unwrap();
+        let win = lua_string(
+            &mut server,
+            "return tostring(vim.api.nvim_get_current_win())",
+        );
+
+        // In the same request: the detach that follows closes this channel, which the test UI shares.
+        let closed = lua_string(
+            &mut server,
+            "vim.cmd.quit() return table.concat(_G.gzy_closed, ',')",
+        );
+
+        assert_eq!(closed, win);
     }
 
     #[test]
@@ -542,7 +1164,7 @@ mod tests {
         let path = five_lines(&dir);
         let mut server = started_server(dir.path());
 
-        server.prepare_attach(Some(&path)).unwrap();
+        server.prepare_attach(Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
 
         assert_eq!(place_in_file(&mut server).place, Place { path, line: 1 });
@@ -558,10 +1180,40 @@ mod tests {
             .lua(leave, vec![path.to_str().unwrap().into()])
             .unwrap();
 
-        server.prepare_attach(Some(&path)).unwrap();
+        server.prepare_attach(Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
 
         assert_eq!(place_in_file(&mut server).place.line, 4);
+    }
+
+    /// Opens five.txt with the cursor left on line 4, asking for `line`; returns where the cursor lands.
+    fn open_at(line: u32) -> u32 {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let mut server = started_server(dir.path());
+        let leave = "vim.cmd.edit(vim.fn.fnameescape(...)) vim.api.nvim_win_set_cursor(0, {4, 0}) vim.cmd.enew()";
+        server
+            .lua(leave, vec![path.to_str().unwrap().into()])
+            .unwrap();
+
+        let edit = Edit {
+            path,
+            line: Some(line),
+        };
+        server.prepare_attach(Some(&edit)).unwrap();
+        server.attach_test_ui().unwrap();
+
+        place_in_file(&mut server).place.line
+    }
+
+    #[test]
+    fn opening_a_file_at_a_line_puts_the_cursor_there_over_the_one_nvim_remembers() {
+        assert_eq!(open_at(2), 2);
+    }
+
+    #[test]
+    fn opening_a_file_past_its_end_puts_the_cursor_on_its_last_line() {
+        assert_eq!(open_at(9), 5);
     }
 
     #[test]
@@ -575,7 +1227,7 @@ mod tests {
             .lua(edit, vec![path.to_str().unwrap().into()])
             .unwrap();
 
-        server.prepare_attach(Some(&path)).unwrap();
+        server.prepare_attach(Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
 
         let landed = place_in_file(&mut server).place.line;
@@ -598,11 +1250,19 @@ mod tests {
                            vim.api.nvim_exec_autocmds('FileType', { buffer = args.buf }) end })";
         server.lua(lazy_loader, Vec::new()).unwrap();
 
-        server.prepare_attach(Some(&path)).unwrap();
+        server.prepare_attach(Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
         place_in_file(&mut server);
 
         assert_eq!(lua_string(&mut server, "return vim.bo.filetype"), "lua");
+    }
+
+    #[test]
+    fn user_config_can_tell_it_runs_in_gzy() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+
+        assert_eq!(lua_string(&mut server, "return tostring(vim.g.gzy)"), "1");
     }
 
     #[test]
@@ -614,7 +1274,7 @@ mod tests {
                       callback = function() table.insert(_G.gzy_edits, vim.api.nvim_buf_get_name(0)) end })";
         server.lua(record, Vec::new()).unwrap();
 
-        server.prepare_attach(Some(&path)).unwrap();
+        server.prepare_attach(Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
         place_in_file(&mut server);
 
@@ -627,7 +1287,9 @@ mod tests {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
 
-        server.prepare_attach(Some(&five_lines(&dir))).unwrap();
+        server
+            .prepare_attach(Some(&file(&five_lines(&dir))))
+            .unwrap();
         server.attach_test_ui().unwrap();
         place_in_file(&mut server);
 
@@ -641,7 +1303,9 @@ mod tests {
     fn an_edit_whose_ui_left_before_it_ran_is_dropped() {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
-        server.prepare_attach(Some(&five_lines(&dir))).unwrap();
+        server
+            .prepare_attach(Some(&file(&five_lines(&dir))))
+            .unwrap();
 
         // UIEnter with no UI left attached; vim.wait runs the scheduled edit.
         let enter =
@@ -656,7 +1320,9 @@ mod tests {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
         server.attach_test_ui().unwrap();
-        server.prepare_attach(Some(&five_lines(&dir))).unwrap();
+        server
+            .prepare_attach(Some(&file(&five_lines(&dir))))
+            .unwrap();
 
         let supersede = "vim.api.nvim_exec_autocmds('UIEnter', {}) require('gzy').prepare_attach(nil) \
                          vim.wait(100, function() return false end)";

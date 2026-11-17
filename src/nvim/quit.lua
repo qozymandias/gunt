@@ -300,6 +300,9 @@ vim.api.nvim_create_autocmd('QuitPre', {
 
 vim.api.nvim_create_autocmd('ExitPre', {
   group = group,
+  -- So the window swap fires WinNew, WinClosed and the rest for the user's autocmds: a plugin that floats a window
+  -- beside each window (a minimap) would otherwise leave its float on the closed window, one more per quit.
+  nested = true,
   callback = function()
     local cmd = current or {}
     current = nil
