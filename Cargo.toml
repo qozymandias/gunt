@@ -11,9 +11,16 @@ portable-pty = "0.9.0"
 ratatui = "0.30"
 rootcause = { version = "0.13", features = ["compat-anyhow1"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "signal", "sync", "time"] }
+tracing = "0.1.44"
+tracing-chrome = "0.7.2"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 tui-term = "0.3.4"
 vt100 = "0.16.2"
 
 [dev-dependencies]
 insta = "1"
 proptest = "1"
+
+# Line tables let samply and other profilers name functions and lines in the release binary.
+[profile.release]
+debug = "line-tables-only"

@@ -1,11 +1,17 @@
 //! The handover between gzy and nvim: `e` picks the file nvim should open, the terminal goes to `nvim --remote-ui`
 //! until its UI detaches, and gzy then selects the hunk under nvim's cursor.
 
-use std::{io::stdout, os::unix::ffi::OsStrExt, path::Path, process::Command, time::Duration};
+use std::{
+    io::stdout,
+    os::unix::ffi::OsStrExt,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use ratatui::{
     DefaultTerminal,
     crossterm::{
+        event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
         execute,
         terminal::{EnterAlternateScreen, enable_raw_mode},
     },
@@ -15,37 +21,80 @@ use rootcause::prelude::*;
 use crate::{
     app::{App, Flow, Focus},
     git::diff::{FileDiff, Side},
-    nvim::{Attach, Buffer, Cursor, Edit, Revival},
+    nvim::{Attach, Buffer, Cursor, Edit, Revival, Server},
+    tree::{Key, Node},
     ui::sanitise,
 };
 
-/// How long the first `e` waits for nvim to finish starting. A heavy config can take seconds.
-const STARTUP_LIMIT: Duration = Duration::from_secs(30);
+/// How long a switch waits on nvim before saying so on screen; nvim usually answers well within it.
+const QUIET_WAIT: Duration = Duration::from_millis(250);
+/// How often a switch waiting on nvim checks for Esc.
+const WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// What a switch waits on nvim for.
+#[derive(Clone, Copy)]
+enum NvimWait {
+    Start,
+    /// To answer, which it does only once its main loop is free.
+    Answer,
+}
+
+impl NvimWait {
+    fn waiting(self) -> &'static str {
+        match self {
+            Self::Start => "waiting for nvim to start - Esc cancels",
+            Self::Answer => "nvim is busy - waiting, Esc cancels",
+        }
+    }
+
+    fn cancelled(self) -> &'static str {
+        match self {
+            Self::Start => "nvim is still starting - e tries again",
+            Self::Answer => "nvim is still busy - e tries again",
+        }
+    }
+
+    /// Whether `key` gives up waiting.
+    fn cancels(key: KeyEvent) -> bool {
+        key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+    }
+}
 
 impl App {
     /// `e`: nvim with the selected file open, as `nvim <file>` opens it. A commit's file opens at the selected
     /// hunk, at its line in that commit.
     pub(crate) fn edit(&mut self) -> Flow {
-        let (entry, line) = match (self.focus, &self.log.files) {
-            (Focus::Status(_), _) => (self.selected(), None),
-            (Focus::Log, Some(_)) => (
-                self.commit_file(),
-                self.hunks()
-                    .get(self.hunk)
-                    .map(|hunk| *hunk.target().start()),
-            ),
+        let (path, line) = match (self.focus, &self.log.files) {
+            (Focus::Files, _) => {
+                if let Some(Node::Dir { path, .. }) = self.selected_row().map(|row| row.node) {
+                    let name = sanitise(path.as_os_str().as_bytes());
+                    self.message = Some(format!("{name}/ is a directory - select a file"));
+                    return Flow::Continue;
+                }
+                (self.selected().map(|file| &file.path), None)
+            }
+            (Focus::Log, Some(_)) => {
+                self.settle_diff();
+                (
+                    self.commit_file().map(|entry| &entry.path),
+                    self.hunks()
+                        .nth(self.hunk)
+                        .map(|hunk| *hunk.target().start()),
+                )
+            }
             (Focus::Log, None) => {
                 self.message = Some("Enter to list the commit's files".to_owned());
                 return Flow::Continue;
             }
         };
-        let Some(entry) = entry else {
+        let Some(relative) = path else {
             return Flow::Continue;
         };
-        let path = self.repo.root().join(&entry.path);
+        let path = self.repo.root().join(relative);
         // The worktree decides, not the status code: a conflict can be deleted on either side or both.
         if path.symlink_metadata().is_err() {
-            let name = sanitise(entry.path.as_os_str().as_bytes());
+            let name = sanitise(relative.as_os_str().as_bytes());
             self.message = Some(format!("{name} is deleted - nothing to edit"));
             return Flow::Continue;
         }
@@ -54,6 +103,7 @@ impl App {
 
     /// Hands the terminal to nvim until its UI detaches, then resumes at nvim's cursor. nvim failing is shown
     /// in the status line; only failing to restore or re-enter the terminal is an error.
+    #[tracing::instrument(skip_all)]
     pub(crate) fn switch(
         &mut self,
         terminal: &mut DefaultTerminal,
@@ -67,14 +117,20 @@ impl App {
             }
         };
         ratatui::try_restore()?;
-        let client = Command::new("nvim")
-            .arg("--remote-ui")
-            .arg("--server")
-            .arg(&attach.server_name)
-            .status();
-        enable_raw_mode()?;
-        execute!(stdout(), EnterAlternateScreen)?;
-        terminal.clear()?;
+        // Includes the time spent editing, so it is not the switch latency.
+        let client = tracing::info_span!("nvim_remote_ui").in_scope(|| {
+            Command::new("nvim")
+                .arg("--remote-ui")
+                .arg("--server")
+                .arg(&attach.server_name)
+                .status()
+        });
+        tracing::info_span!("reenter_terminal").in_scope(|| -> rootcause::Result<()> {
+            enable_raw_mode()?;
+            execute!(stdout(), EnterAlternateScreen)?;
+            terminal.clear()?;
+            Ok(())
+        })?;
         let place = match client {
             Err(err) => Err(report!("running nvim --remote-ui: {err}")),
             Ok(_) if !self.server.alive() => Err(report!("nvim exited; e starts it again")),
@@ -97,20 +153,22 @@ impl App {
         Ok(())
     }
 
-    /// Restarts nvim if it has exited, waits for its startup (saying so on screen), and readies it for a UI.
+    /// Restarts nvim if it has exited, waits for its startup, and readies it for a UI, saying so on screen while
+    /// nvim is slow to answer.
+    #[tracing::instrument(skip_all)]
     fn prepare_switch(
         &mut self,
         terminal: &mut DefaultTerminal,
         edit: Option<&Edit>,
     ) -> rootcause::Result<Attach> {
         let revival = self.server.revive()?;
-        if !self.server.started() {
-            self.message = Some("waiting for nvim to start".to_owned());
-            terminal.draw(|frame| self.render(frame))?;
-            self.message = None;
-            self.server.wait_started(STARTUP_LIMIT)?;
-        }
-        let mut attach = self.server.prepare_attach(edit)?;
+        self.wait_on_nvim(terminal, NvimWait::Start, |server| {
+            server.poll_started(WAIT_SLICE)
+        })?;
+        let mut preparing = self.server.prepare_attach(edit)?;
+        let mut attach = self.wait_on_nvim(terminal, NvimWait::Answer, |server| {
+            server.poll_attach(&mut preparing, WAIT_SLICE)
+        })?;
         if revival == Revival::Restarted {
             attach
                 .notices
@@ -119,9 +177,45 @@ impl App {
         Ok(attach)
     }
 
-    /// Back from nvim: refreshes, then selects the file at nvim's cursor and a hunk for its line: one containing
-    /// the line in the focused list, else in the other list, else the nearest in the focused list, or in the
-    /// other list when only that one has the file.
+    /// Polls `poll` until it has an answer, which has no deadline as a busy nvim answers late rather than never.
+    /// Once the wait is noticeable it says so on screen; Esc or Ctrl-C gives up. Other keys are dropped: they were
+    /// typed for nvim, which gzy cannot hand them to.
+    fn wait_on_nvim<T>(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        wait: NvimWait,
+        mut poll: impl FnMut(&mut Server) -> Option<rootcause::Result<T>>,
+    ) -> rootcause::Result<T> {
+        let start = Instant::now();
+        loop {
+            if let Some(answer) = poll(&mut self.server) {
+                self.message = None;
+                return answer;
+            }
+            if !self.server.alive() {
+                bail!("nvim exited; e starts it again");
+            }
+            let mut redraw = self.message.is_none() && start.elapsed() >= QUIET_WAIT;
+            while event::poll(Duration::ZERO)? {
+                match event::read()? {
+                    Event::Resize(..) => redraw = true,
+                    event => {
+                        if event.as_key_press_event().is_some_and(NvimWait::cancels) {
+                            bail!("{}", wait.cancelled());
+                        }
+                    }
+                }
+            }
+            if redraw {
+                self.message = Some(wait.waiting().to_owned());
+                self.draw(terminal)?;
+            }
+        }
+    }
+
+    /// Back from nvim: refreshes, then selects the file at nvim's cursor and the hunk of its diff containing the
+    /// line, else the nearest one.
+    #[tracing::instrument(skip_all)]
     pub(crate) fn resume(&mut self, cursor: Option<Cursor>) {
         self.refresh();
         let Some(cursor) = cursor else {
@@ -136,73 +230,65 @@ impl App {
         let Some(path) = relative else {
             return;
         };
-        // Only the status lists hold worktree files to find the cursor in.
-        let Focus::Status(origin) = self.focus else {
+        // Only the Files list holds worktree files to find the cursor in.
+        if self.focus != Focus::Files || !self.status.files.iter().any(|file| file.path == path) {
+            return;
+        }
+        let path = path.to_owned();
+        let before = self.selected_key();
+        let Some(row) = self.reveal(&path) else {
             return;
         };
-        let containing = [origin, origin.other()].into_iter().find_map(|side| {
-            let located = self.locate(side, path, place.line)?;
-            let hunk = located.diff.hunk_containing(located.line?)?;
-            Some((side, located.index, Some(hunk)))
-        });
-        let chosen = containing.or_else(|| {
-            [origin, origin.other()].into_iter().find_map(|side| {
-                let index = self
-                    .entries(side)
-                    .iter()
-                    .position(|entry| entry.path == path)?;
-                // Selected even when its diff fails, so the diff pane says why.
-                let hunk = self
-                    .locate(side, path, place.line)
-                    .and_then(|located| located.diff.hunk_at(located.line?));
-                Some((side, index, hunk))
-            })
-        });
-        let Some((side, index, hunk)) = chosen else {
-            return;
-        };
-        if self.focus != Focus::Status(side) || self.list(side).selected() != Some(index) {
-            self.focus = Focus::Status(side);
-            self.list_mut(side).select(Some(index));
+        // Selected even when its diff fails, so the diff pane says why.
+        self.files.state.select(Some(row));
+        if before != Some(Key::File(path)) {
             self.diff_scroll = 0;
             self.hunk = 0;
             self.load_diff();
         }
-        if let Some(hunk) = hunk {
+        self.settle_diff();
+        if let Some(hunk) = self.hunk_for(place.line) {
             self.hunk = hunk;
             self.scroll_to_hunk();
         }
     }
 
-    /// `path` in the `side` list, with its diff and worktree `line` in that diff's new-side coordinates. `None`
-    /// when it is not listed or a diff fails.
-    fn locate(&self, side: Side, path: &Path, line: u32) -> Option<Located> {
-        let entries = self.entries(side);
-        let index = entries.iter().position(|entry| entry.path == path)?;
-        let diff = self.diff_of(side, &entries[index]).ok()?;
-        let line = match side {
-            Side::Unstaged => Some(line),
-            // The unstaged list is current, as resume refreshes first; an untracked file's all-added diff leaves
-            // it no index lines.
-            Side::Staged => match self
-                .entries(Side::Unstaged)
-                .iter()
-                .find(|entry| entry.path == path)
-            {
-                Some(entry) => self.diff_of(Side::Unstaged, entry).ok()?.to_old(line),
-                None => Some(line),
-            },
+    /// The selected file's hunk for worktree `line`, across its sections: one containing it unstaged, else
+    /// staged, else the nearest unstaged, else the nearest staged.
+    fn hunk_for(&self, line: u32) -> Option<usize> {
+        let unstaged = self
+            .sections()
+            .iter()
+            .find(|section| section.side == Some(Side::Unstaged));
+        // A line only in the worktree has no index line; nor has any line of an untracked file's all-added diff.
+        let index_line = match unstaged {
+            Some(section) => section
+                .diff
+                .as_ref()
+                .ok()
+                .and_then(|diff| diff.to_old(line)),
+            None => Some(line),
         };
-        Some(Located { index, diff, line })
+        let sections = self
+            .sections()
+            .iter()
+            .scan(0, |first, section| {
+                let offset = *first;
+                *first += section.hunks().len();
+                Some((offset, section))
+            })
+            .collect::<Vec<_>>();
+        let find = |pick: fn(&FileDiff, u32) -> Option<usize>| {
+            sections.iter().find_map(|(offset, section)| {
+                let line = match section.side? {
+                    Side::Unstaged => line,
+                    Side::Staged => index_line?,
+                };
+                pick(section.diff.as_ref().ok()?, line).map(|hunk| offset + hunk)
+            })
+        };
+        find(FileDiff::hunk_containing).or_else(|| find(FileDiff::hunk_at))
     }
-}
-
-/// A file found in one of the lists.
-struct Located {
-    index: usize,
-    diff: FileDiff,
-    /// nvim's cursor line on that list's side; `None` for a line only in the worktree, which the index lacks.
-    line: Option<u32>,
 }
 
 #[cfg(test)]
@@ -212,7 +298,11 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
     use super::*;
-    use crate::{app::Pane, nvim::Place, test_support::TempRepo};
+    use crate::{
+        app::{Pane, Section},
+        nvim::Place,
+        test_support::TempRepo,
+    };
 
     fn press(app: &mut App, code: KeyCode) -> Flow {
         app.handle(KeyEvent::from(code))
@@ -262,6 +352,17 @@ mod tests {
         let flow = press(&mut app, KeyCode::Char('e'));
 
         assert_eq!(flow, Flow::Switch(Some(edit_of(&repo, "f.txt", Some(17)))));
+    }
+
+    #[test]
+    fn e_straight_after_moving_to_a_commit_file_opens_it_at_its_own_hunk() {
+        let repo = TempRepo::new();
+        let mut app = open_commit(&repo);
+        press(&mut app, KeyCode::Char('j'));
+
+        let flow = press(&mut app, KeyCode::Char('e'));
+
+        assert_eq!(flow, Flow::Switch(Some(edit_of(&repo, "g.txt", Some(1)))));
     }
 
     #[test]
@@ -356,6 +457,59 @@ mod tests {
         let flow = press(&mut app, KeyCode::Char('e'));
 
         assert_eq!(flow, Flow::Switch(Some(edit_of(&repo, "g.txt", None))));
+    }
+
+    #[test]
+    fn e_on_a_directory_is_refused_from_the_list_and_the_terminal() {
+        let repo = TempRepo::new();
+        repo.write("d/f.txt", "f\n");
+        let mut app = repo.app();
+
+        let from_list = (press(&mut app, KeyCode::Char('e')), app.message.clone());
+        press(&mut app, KeyCode::BackTab);
+        let from_terminal = (press(&mut app, KeyCode::Char('e')), app.message.clone());
+
+        let refused = || {
+            (
+                Flow::Continue,
+                Some("d/ is a directory - select a file".to_owned()),
+            )
+        };
+        assert_eq!((from_list, from_terminal), (refused(), refused()));
+    }
+
+    #[test]
+    fn returning_to_a_file_revealed_at_the_selected_index_loads_its_diff() {
+        let repo = TempRepo::new();
+        repo.write("d/f.txt", "f\n");
+        repo.write("z.txt", "z\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+
+        app.resume(saved(repo.path().join("d/f.txt"), 1));
+
+        let content = app
+            .hunks()
+            .next()
+            .map(|hunk| hunk.lines()[0].content.clone());
+        assert_eq!(content, Some(b"f".to_vec()));
+    }
+
+    #[test]
+    fn returning_into_a_collapsed_directory_expands_it() {
+        let repo = TempRepo::new();
+        repo.write("d/f.txt", "f\n");
+        repo.write("z.txt", "z\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+
+        app.resume(saved(repo.path().join("d/f.txt"), 1));
+
+        assert_eq!(
+            app.selected().map(|entry| entry.path.clone()),
+            Some("d/f.txt".into())
+        );
     }
 
     #[test]
@@ -510,22 +664,19 @@ mod tests {
         let repo = TempRepo::new();
         staged_under_unstaged(&repo);
         let mut app = repo.app();
-        press(&mut app, KeyCode::Tab);
-        press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Char('j'));
 
-        // Index line 20; unmapped, line 30 is nearer the second staged hunk.
+        // Index line 20, the staged section's first hunk after the unstaged one; unmapped, line 30 is nearer the
+        // second staged hunk.
         app.resume(saved(repo.path().join("f.txt"), 30));
 
-        assert_eq!((app.focus, app.hunk), (Focus::Status(Side::Staged), 0));
+        assert_eq!((app.focus, app.hunk), (Focus::Files, 1));
     }
 
     #[test]
-    fn returning_inside_a_hunk_of_the_other_list_selects_it() {
+    fn returning_inside_an_unstaged_hunk_of_a_partly_staged_file_selects_it() {
         let repo = TempRepo::new();
         staged_under_unstaged(&repo);
         let mut app = repo.app();
-        press(&mut app, KeyCode::Tab);
 
         app.resume(saved(repo.path().join("f.txt"), 3));
 
@@ -533,9 +684,9 @@ mod tests {
             (
                 app.focus,
                 app.hunk,
-                app.selected().map(|entry| entry.path.clone())
+                app.selected().map(|file| file.path.clone())
             ),
-            (Focus::Status(Side::Unstaged), 0, Some("f.txt".into()))
+            (Focus::Files, 0, Some("f.txt".into()))
         );
     }
 
@@ -552,45 +703,23 @@ mod tests {
         assert_eq!(
             (
                 app.selected().map(|entry| entry.path.clone()),
-                matches!(app.diff, Some(Err(_)))
+                matches!(app.sections(), [Section { diff: Err(_), .. }])
             ),
             (Some("f.txt".into()), true)
         );
     }
 
     #[test]
-    fn returning_to_a_file_untracked_since_its_staged_deletion_selects_it_in_the_unstaged_list() {
+    fn returning_to_a_file_untracked_since_its_staged_deletion_selects_its_untracked_hunk() {
         let repo = TempRepo::new();
         repo.write("f.txt", "1\n2\n3\n");
         repo.commit_all();
         repo.git(["rm", "-q", "--cached", "f.txt"]);
         let mut app = repo.app();
-        press(&mut app, KeyCode::Tab);
 
         app.resume(saved(repo.path().join("f.txt"), 1));
 
-        assert_eq!((app.focus, app.hunk), (Focus::Status(Side::Unstaged), 0));
-    }
-
-    #[test]
-    fn returning_to_a_file_listed_only_in_the_other_list_selects_it_there() {
-        let repo = TempRepo::new();
-        repo.conflict("f.txt");
-        repo.write("s.txt", "s\n");
-        repo.git(["add", "s.txt"]);
-        let mut app = repo.app();
-        press(&mut app, KeyCode::Tab);
-
-        app.resume(saved(repo.path().join("f.txt"), 1));
-
-        assert_eq!(
-            (
-                app.focus,
-                app.selected().map(|entry| entry.path.clone()),
-                matches!(app.diff, Some(Err(_)))
-            ),
-            (Focus::Status(Side::Unstaged), Some("f.txt".into()), true)
-        );
+        assert_eq!((app.focus, app.hunk), (Focus::Files, 0));
     }
 
     #[test]

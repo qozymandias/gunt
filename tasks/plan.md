@@ -21,6 +21,10 @@ nvim-highlighted diff, stage/unstage by file, hunk and line, and a seamless `e` 
 - **All Lua lives in `src/nvim/gzy.lua`**, sent once per server start with `nvim_exec_lua`; Rust calls named
   functions in it. No plugin install.
 - **Highlighting reads snapshots, never live buffers.** Unsaved edits cannot shift colours.
+- **One row per path.** `Status` holds `files`, each with an optional staged and an optional unstaged
+  `Entry`, coalesced by path in git's record order. The diff pane holds one section per changed side; a
+  hunk index runs across sections, so hunk staging (T14/T15) stages a hunk in the unstaged section and
+  unstages one in the staged section.
 
 ## Dependency Graph
 
@@ -74,7 +78,7 @@ all --> T17 CI --> T18 release walk-through
 - [ ] T13: Highlighted diff view with overlay
 
 ### Phase 5: Hunk and line staging
-- [ ] T14: Patch generator and staging laws
+- [x] T14: Patch generator and staging laws
 - [ ] T15: Hunk and line staging UI
 
 ### Checkpoint 3
@@ -98,10 +102,37 @@ all --> T17 CI --> T18 release walk-through
 ### Checkpoint 5d
 - [x] Story 8 and criterion 9 pass live
 
+### Phase 5e: File tree
+- [x] T28: Tree rows
+- [x] T29: Tree selection, collapse and flat toggle in the app
+
+### Phase 5f: One Files list (SPEC "Files list", story 1, criterion 11)
+- [x] T32: Status as files, and file staging with isolated pathspecs
+- [x] T33: One Files list in the app
+- [x] T34: Stacked diff of a partly staged file
+- [x] T35: Exact-path unstaging, and refusing an untracked nested repository
+
+### Checkpoint 5f
+- [x] Criterion 11 passes live
+
+### Phase 5e (continued): File tree on the Files list
+- [x] T30: Directory diff
+- [ ] T38: Lazy untracked diffs in a directory diff
+- [ ] T31: Stage and unstage a directory
+
+### Checkpoint 5e
+- [ ] Story 9 and criterion 10 pass live
+
 ### Phase 6: Measure and ship
 - [ ] T16: Latency harness and switch timing log
 - [ ] T17: CI
 - [ ] T18: Release walk-through
+- [x] T36: Opt-in tracing and release profiling
+- [x] T37: Faster status and staging, from a real trace
+- [x] T39: Saved index stat data and an unmoved log, from a real trace
+- [x] T40: A busy nvim delays a switch instead of failing it
+- [x] T41: nvim stalls in the trace, with the autocmds that ran in them
+- [x] T42: Diffs load in the background, dropping selections already left
 
 ### Checkpoint: Complete
 - [ ] Every success criterion in `SPEC.md` met and recorded
@@ -121,6 +152,9 @@ Phase 3. Everything touching `src/app.rs` is sequential.
 | User configs fight gzy (own `<leader>gg`, session plugins, auto-quit plugins) | Medium | T2 and T18 test against a lazy.nvim config, e.g. LazyVim |
 | `git apply --cached` rejects generated patches on edge cases (no-newline, CRLF) | Medium | Laws in T14 with generators weighted toward those cases |
 | `vim.diff` renamed to `vim.text.diff` in 0.12 | Low | Lua uses `vim.text.diff or vim.diff`; CI covers 0.11 and stable |
+| A pathspec for a file also matches entries under a directory of the same name | Medium | T32: `:(exclude,literal)<path>/` beside each path, without `--literal-pathspecs`; tests stage `d/p` beside `d/p/q` and unstage beside a rename out |
+| T33 leaves a partly staged file showing only its unstaged diff until T34 | Low | T33 and T34 land in the same turn; Checkpoint 5f checks both |
+| Excluding `<path>/` also excludes a submodule `<path>`, and splits a rename `d/f` to `d` into two resets | Medium | T35: unstaging writes HEAD's exact entries with one `update-index`, no pathspecs |
 
 ## Open Questions
 

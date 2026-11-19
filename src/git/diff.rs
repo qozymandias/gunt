@@ -27,19 +27,24 @@ impl Side {
             Self::Staged => "Staged",
         }
     }
-
-    pub fn other(self) -> Self {
-        match self {
-            Self::Unstaged => Self::Staged,
-            Self::Staged => Self::Unstaged,
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct FileDiff {
     pub mode: Option<ModeChange>,
+    pub presence: Presence,
     pub content: Content,
+}
+
+/// Whether the file is on both sides of the diff, or only one, with its mode there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presence {
+    /// On both sides; a type change counts, as its two sections cover the same path.
+    Both,
+    /// Only on the new side.
+    Created(String),
+    /// Only on the old side.
+    Deleted(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,13 +131,35 @@ impl Renames {
     }
 }
 
+/// `git diff --no-renames` output on one side for a file or a directory, split into sections, that each file's
+/// diff is picked out of.
+pub struct Diffs(Vec<Vec<u8>>);
+
+impl Diffs {
+    /// The diff of the file at `path`: its own sections, without those of files under a directory of the same
+    /// name, which a pathspec also matches. A file git prints nothing for has no content change.
+    pub fn of(&self, path: &Path) -> rootcause::Result<FileDiff> {
+        let own = FileDiff::own(self.0.iter().map(Vec::as_slice), path);
+        FileDiff::parse(&own).attach_with(|| path.display().to_string())
+    }
+}
+
 impl Repo {
+    #[tracing::instrument(skip_all)]
     pub fn diff(&self, path: &Path, side: Side) -> rootcause::Result<FileDiff> {
+        self.diffs(path, side)?.of(path)
+    }
+
+    /// Every modified, added and deleted file's diff at or under `path` on `side`, renames unpaired.
+    #[tracing::instrument(skip_all)]
+    pub fn diffs(&self, path: &Path, side: Side) -> rootcause::Result<Diffs> {
         let output = self.diff_output(&[path], side, Renames::Off)?;
-        FileDiff::parse(&output).attach_with(|| path.display().to_string())
+        let sections = FileDiff::sections(&output).into_iter().map(<[u8]>::to_vec);
+        Ok(Diffs(sections.collect()))
     }
 
     /// A rename's diff from `from` to `path`: only the lines that changed, as git shows a rename.
+    #[tracing::instrument(skip_all)]
     pub fn diff_rename(&self, from: &Path, path: &Path, side: Side) -> rootcause::Result<FileDiff> {
         let output = self.diff_output(&[from, path], side, Renames::Find)?;
         FileDiff::parse_rename(&output, from, path)
@@ -140,6 +167,7 @@ impl Repo {
     }
 
     /// `entry`'s diff in the commit `commit` against `base`, as `Repo::changes` listed it.
+    #[tracing::instrument(skip_all)]
     pub fn commit_diff(
         &self,
         base: &str,
@@ -171,12 +199,15 @@ impl Repo {
     ) -> rootcause::Result<Vec<u8>> {
         let mut command = self.diff_command(renames);
         if side == Side::Staged {
-            command.arg("--cached");
+            // `--cached` prints an unquoted `* Unmerged path <path>` line for a conflict, which lands inside the
+            // previous file's section; the conflict's error comes from the unstaged `diff --cc` instead.
+            command.args(["--cached", "--diff-filter=u"]);
         }
         command.arg("--").args(paths).run(&[0])
     }
 
     /// An all-added diff for an untracked file, without touching the index.
+    #[tracing::instrument(skip_all)]
     pub fn diff_untracked(&self, path: &Path) -> rootcause::Result<FileDiff> {
         let mut command = self.diff_command(Renames::Off);
         // Absolute, because --no-index reads a bare `-` operand as stdin even after `--`.
@@ -214,6 +245,7 @@ impl FileDiff {
             .peekable();
         let mut binary = false;
         let (mut old_mode, mut new_mode, mut sections) = (None, None, vec![]);
+        let (mut deleted, mut created) = (None, None);
         let mut hunks = vec![];
         while lines.peek().is_some() {
             std::iter::from_fn(|| lines.next_if(|line| !line.starts_with(b"@@"))).for_each(
@@ -226,14 +258,14 @@ impl FileDiff {
                         sections.push(line);
                     } else if line.starts_with(b"Binary files ") || line == b"GIT binary patch" {
                         binary = true;
-                    } else if let Some(mode) =
-                        mode(b"old mode ").or_else(|| mode(b"deleted file mode "))
-                    {
+                    } else if let Some(mode) = mode(b"old mode ") {
                         old_mode = Some(mode);
-                    } else if let Some(mode) =
-                        mode(b"new mode ").or_else(|| mode(b"new file mode "))
-                    {
+                    } else if let Some(mode) = mode(b"deleted file mode ") {
+                        deleted = Some(mode);
+                    } else if let Some(mode) = mode(b"new mode ") {
                         new_mode = Some(mode);
+                    } else if let Some(mode) = mode(b"new file mode ") {
+                        created = Some(mode);
                     }
                 },
             );
@@ -243,8 +275,14 @@ impl FileDiff {
                 hunks.push(hunk.attach_with(|| String::from_utf8_lossy(header).into_owned())?);
             }
         }
+        let presence = match (&deleted, &created) {
+            (Some(mode), None) => Presence::Deleted(mode.clone()),
+            (None, Some(mode)) => Presence::Created(mode.clone()),
+            _ => Presence::Both,
+        };
         let mode = old_mode
-            .zip(new_mode)
+            .or(deleted)
+            .zip(new_mode.or(created))
             .map(|(old, new)| ModeChange { old, new });
         // Every section of one path shares its `diff --git` line; two sections only arise from a type change.
         if sections.len() > 2 || sections.windows(2).any(|pair| pair[0] != pair[1]) {
@@ -255,7 +293,11 @@ impl FileDiff {
         } else {
             Content::Text(hunks)
         };
-        Ok(Self { mode, content })
+        Ok(Self {
+            mode,
+            presence,
+            content,
+        })
     }
 
     /// Parses the section of `git diff --find-renames -- from to` output that renames `from` to `to`. A pathspec
@@ -273,14 +315,20 @@ impl FileDiff {
     /// Parses `path`'s own sections of `git diff --no-renames -- path` output, leaving out the files under a
     /// directory of the same name that the pathspec also matches.
     fn parse_path(output: &[u8], path: &Path) -> rootcause::Result<Self> {
-        let sections = Self::sections(output)
-            .into_iter()
-            .filter(|section| Self::names(section, path))
-            .collect::<Vec<_>>();
-        if sections.is_empty() {
+        let own = Self::own(Self::sections(output), path);
+        if own.is_empty() {
             bail!("git diff does not show this file");
         }
-        Self::parse(&sections.concat())
+        Self::parse(&own)
+    }
+
+    /// `path`'s own sections of `git diff --no-renames` output.
+    fn own<'a>(sections: impl IntoIterator<Item = &'a [u8]>, path: &Path) -> Vec<u8> {
+        sections
+            .into_iter()
+            .filter(|section| Self::names(section, path))
+            .collect::<Vec<_>>()
+            .concat()
     }
 
     /// `git diff` output split before each `diff ` line.
@@ -303,13 +351,16 @@ impl FileDiff {
             .collect()
     }
 
-    /// Whether `section` opens `diff --git a/<path> b/<path>`. Both names are quoted alike, as they differ only
-    /// in their prefix, so the line splits at its middle space.
+    /// Whether `section` opens `diff --git a/<path> b/<path>`, or `diff --cc <path>` for a conflict. Both names
+    /// are quoted alike, as they differ only in their prefix, so the line splits at its middle space.
     fn names(section: &[u8], path: &Path) -> bool {
         let line = section
             .split(|byte| *byte == b'\n')
             .next()
             .unwrap_or_default();
+        if let Some(name) = line.strip_prefix(b"diff --cc ") {
+            return Self::unquote(name).as_deref() == Some(path.as_os_str().as_bytes());
+        }
         let Some(names) = line.strip_prefix(b"diff --git ") else {
             return false;
         };
@@ -853,6 +904,7 @@ mod tests {
             diff,
             FileDiff {
                 mode: Some(mode),
+                presence: Presence::Both,
                 content: Content::Text(vec![])
             }
         );
@@ -932,9 +984,40 @@ mod tests {
             diff,
             FileDiff {
                 mode: None,
+                presence: Presence::Created("100644".into()),
                 content: Content::Text(vec![])
             }
         );
+    }
+
+    #[test]
+    fn a_deleted_executable_is_deleted_with_its_mode() {
+        let repo = TempRepo::new();
+        repo.write("run.sh", "echo\n");
+        repo.commit_all();
+        repo.git(["update-index", "--chmod=+x", "run.sh"]);
+        repo.git(["commit", "-q", "-m", "x"]);
+        std::fs::remove_file(repo.path().join("run.sh")).unwrap();
+
+        let diff = repo
+            .repo()
+            .diff(Path::new("run.sh"), Side::Unstaged)
+            .unwrap();
+
+        assert_eq!(diff.presence, Presence::Deleted("100755".into()));
+    }
+
+    #[test]
+    fn a_type_change_is_on_both_sides() {
+        let repo = TempRepo::new();
+        repo.write("link", "x\n");
+        repo.commit_all();
+        std::fs::remove_file(repo.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", repo.path().join("link")).unwrap();
+
+        let diff = repo.repo().diff(Path::new("link"), Side::Unstaged).unwrap();
+
+        assert_eq!(diff.presence, Presence::Both);
     }
 
     #[test]
@@ -1039,17 +1122,46 @@ mod tests {
     }
 
     #[test]
-    fn deletion_and_creation_of_different_files_is_an_error() {
+    fn a_deleted_file_diffs_alone_beside_a_new_file_under_its_name() {
         let repo = TempRepo::new();
-        repo.write("dir/old", "x\n");
+        repo.write("d/p", "x\n");
         repo.commit_all();
-        repo.git(["rm", "-q", "dir/old"]);
-        repo.write("dir/new", "y\n");
-        repo.git(["add", "dir/new"]);
+        repo.git(["rm", "-q", "d/p"]);
+        repo.write("d/p/q", "y\n");
+        repo.git(["add", "d/p/q"]);
 
-        let diff = repo.repo().diff(Path::new("dir"), Side::Staged);
+        let diff = repo.repo().diff(Path::new("d/p"), Side::Staged).unwrap();
 
-        assert!(diff.is_err(), "{diff:?}");
+        let lines = diff.hunks().iter().flat_map(Hunk::lines);
+        assert_eq!(
+            lines
+                .map(|line| (line.kind, line.content.clone()))
+                .collect::<Vec<_>>(),
+            [(LineKind::Removed, b"x".to_vec())]
+        );
+    }
+
+    #[test]
+    fn a_conflicts_name_does_not_leak_into_a_staged_neighbours_directory_diff() {
+        let repo = TempRepo::new();
+        repo.write("d/a", "a\n");
+        repo.conflict("d/z\n@@");
+        repo.write("d/a", "b\n");
+        repo.git(["add", "d/a"]);
+
+        let diffs = repo.repo().diffs(Path::new("d"), Side::Staged).unwrap();
+
+        let lines = diffs.of(Path::new("d/a")).unwrap();
+        let lines = lines.hunks().iter().flat_map(Hunk::lines);
+        assert_eq!(
+            lines
+                .map(|line| (line.kind, line.content.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (LineKind::Removed, b"a".to_vec()),
+                (LineKind::Added, b"b".to_vec())
+            ]
+        );
     }
 
     #[test]
@@ -1102,6 +1214,7 @@ mod tests {
             diff,
             FileDiff {
                 mode: None,
+                presence: Presence::Both,
                 content: Content::Text(vec![])
             }
         );
@@ -1164,6 +1277,7 @@ mod tests {
             diff,
             FileDiff {
                 mode: None,
+                presence: Presence::Both,
                 content: Content::Text(vec![])
             }
         );
@@ -1297,6 +1411,7 @@ mod tests {
         assert_eq!(
             FileDiff {
                 mode: None,
+                presence: Presence::Both,
                 content: Content::Binary
             }
             .hunk_at(1),

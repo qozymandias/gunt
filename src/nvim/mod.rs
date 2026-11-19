@@ -20,6 +20,7 @@ use tokio::{
     sync::{Notify, watch},
     task::JoinHandle,
 };
+use tracing::Instrument;
 
 use crate::version::Version;
 
@@ -76,6 +77,23 @@ pub struct Attach {
     /// `v:servername`, which `nvim --remote-ui --server` connects to.
     pub server_name: OsString,
     pub notices: Vec<String>,
+}
+
+/// nvim being got ready for a UI. Dropping it stops waiting; whatever was already sent still runs in nvim.
+#[must_use = "dropping it abandons getting nvim ready"]
+pub struct Preparing(JoinHandle<rootcause::Result<Prepared>>);
+
+impl Drop for Preparing {
+    /// Aborted, so the task's handle on nvim's stdin goes with it and cannot hold up stopping nvim.
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Prepared {
+    attach: Attach,
+    /// Whether this ran the set-up.
+    set_up: bool,
 }
 
 /// Whether `Server::revive` found nvim running.
@@ -159,6 +177,33 @@ type LspReport = Result<Vec<LspClient>, String>;
 struct Events {
     entered: Arc<Notify>,
     lsp: watch::Sender<LspReport>,
+    /// The dispatcher that started nvim, as notifications are handled on a runtime thread, which a scoped one
+    /// does not reach.
+    trace: tracing::Dispatch,
+}
+
+impl Events {
+    /// Records `gzy_stall`'s delay and autocmd events as an `nvim_stall` trace event.
+    fn trace_stall(&self, args: &[Value]) {
+        let ms = args.first().and_then(Value::as_u64);
+        let events = args
+            .get(1)
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |events| {
+                events
+                    .iter()
+                    .map(|event| match event {
+                        Value::String(text) => {
+                            String::from_utf8_lossy(text.as_bytes()).into_owned()
+                        }
+                        other => other.to_string(),
+                    })
+                    .collect()
+            });
+        tracing::dispatcher::with_default(&self.trace, || {
+            tracing::info!(name: "nvim_stall", ms, events = events.join(", "));
+        });
+    }
 }
 
 impl Handler for Events {
@@ -173,6 +218,7 @@ impl Handler for Events {
                     .map_err(|report| report.format_current_context().to_string());
                 self.lsp.send_modify(|lsp| *lsp = report);
             }
+            "gzy_stall" => self.trace_stall(&args),
             _ => {}
         }
     }
@@ -180,6 +226,7 @@ impl Handler for Events {
 
 impl Server {
     /// Spawns nvim in `root` and returns without waiting for its startup, which `wait_started` waits for.
+    #[tracing::instrument(skip_all)]
     pub fn start(root: &Path, config: Config) -> rootcause::Result<Self> {
         let version = match std::process::Command::new("nvim").arg("--version").output() {
             Err(err) if err.kind() == ErrorKind::NotFound => bail!(
@@ -205,6 +252,7 @@ impl Server {
     }
 
     /// Starts a new nvim if this one has exited. A server stopped by `quit` counts as exited.
+    #[tracing::instrument(skip_all)]
     pub fn revive(&mut self) -> rootcause::Result<Revival> {
         if self.alive() {
             return Ok(Revival::Alive);
@@ -229,15 +277,25 @@ impl Server {
     }
 
     /// Waits up to `limit` for nvim to finish starting.
+    #[tracing::instrument(skip_all)]
     pub fn wait_started(&mut self, limit: Duration) -> rootcause::Result<()> {
+        self.poll_started(limit).unwrap_or_else(|| {
+            Err(report!(
+                "nvim did not finish starting within {}s",
+                limit.as_secs()
+            ))
+        })
+    }
+
+    /// How nvim's startup ended, once it has within `limit`; a zero `limit` only checks.
+    pub fn poll_started(&mut self, limit: Duration) -> Option<rootcause::Result<()>> {
         let Some(session) = &mut self.session else {
-            bail!("nvim has stopped");
+            return Some(Err(report!("nvim has stopped")));
         };
-        match session.startup.wait(&self.runtime, limit) {
-            None => bail!("nvim did not finish starting within {}s", limit.as_secs()),
-            Some(Err(message)) => bail!("nvim failed to start: {message}"),
-            Some(Ok(())) => Ok(()),
-        }
+        Some(match session.startup.wait(&self.runtime, limit)? {
+            Err(message) => Err(report!("nvim failed to start: {message}")),
+            Ok(()) => Ok(()),
+        })
     }
 
     /// Whether nvim has finished starting, without waiting.
@@ -260,23 +318,15 @@ impl Server {
         Self::paths(names)
     }
 
-    /// Gets a started nvim ready for a UI: on the first call, maps `<leader>gg` to `:detach` and installs the
-    /// quit override; then arranges for the attaching UI to open `edit`'s file, as `:edit` would.
-    pub fn prepare_attach(&mut self, edit: Option<&Edit>) -> rootcause::Result<Attach> {
-        let mut notices = Vec::new();
-        if !self.session.as_ref().is_some_and(|session| session.set_up) {
-            let set_up = "return require('gzy').set_up(...)";
-            match self.lua(set_up, vec![QUIT_LUA.into()])? {
-                Value::Boolean(false) => {}
-                Value::Boolean(true) => notices.push(
-                    "<leader>gg was mapped in your nvim config; gzy maps it to :detach".to_owned(),
-                ),
-                other => bail!("nvim answered set-up with {other}"),
-            }
-            if let Some(session) = &mut self.session {
-                session.set_up = true;
-            }
-        }
+    /// Starts getting a started nvim ready for a UI: on the first call, maps `<leader>gg` to `:detach` and installs
+    /// the quit override; then arranges for the attaching UI to open `edit`'s file, as `:edit` would. Unlike other
+    /// requests it has no deadline, as nvim answers only once its main loop is free; `poll_attach` waits on it.
+    pub fn prepare_attach(&mut self, edit: Option<&Edit>) -> rootcause::Result<Preparing> {
+        let Some(session) = &self.session else {
+            bail!("nvim has stopped");
+        };
+        let nvim = session.nvim.clone();
+        let set_up = !session.set_up;
         // Omitted rather than sent as Nil, which reaches Lua as the truthy vim.NIL.
         let args = edit.map_or_else(Vec::new, |edit| {
             [Value::Binary(edit.path.as_os_str().as_bytes().to_vec())]
@@ -284,20 +334,70 @@ impl Server {
                 .chain(edit.line.map(Value::from))
                 .collect()
         });
-        let name = match self.lua("return require('gzy').prepare_attach(...)", args)? {
-            Value::String(name) if !name.as_bytes().is_empty() => name,
-            other => {
-                bail!("nvim has no server address for a UI to attach to (v:servername is {other})")
+        let prepare = async move {
+            let mut notices = Vec::new();
+            if set_up {
+                let code = "return require('gzy').set_up(...)";
+                match nvim.exec_lua(code, vec![QUIT_LUA.into()]).await {
+                    Err(err) => bail!("nvim: {err}"),
+                    Ok(Value::Boolean(false)) => {}
+                    Ok(Value::Boolean(true)) => notices.push(
+                        "<leader>gg was mapped in your nvim config; gzy maps it to :detach"
+                            .to_owned(),
+                    ),
+                    Ok(other) => bail!("nvim answered set-up with {other}"),
+                }
             }
+            let code = "return require('gzy').prepare_attach(...)";
+            let name = match nvim.exec_lua(code, args).await {
+                Err(err) => bail!("nvim: {err}"),
+                Ok(Value::String(name)) if !name.as_bytes().is_empty() => name,
+                Ok(other) => bail!(
+                    "nvim has no server address for a UI to attach to (v:servername is {other})"
+                ),
+            };
+            Ok(Prepared {
+                attach: Attach {
+                    server_name: OsStr::from_bytes(name.as_bytes()).to_owned(),
+                    notices,
+                },
+                set_up,
+            })
         };
-        Ok(Attach {
-            server_name: OsStr::from_bytes(name.as_bytes()).to_owned(),
-            notices,
-        })
+        let task = self
+            .runtime
+            .spawn(prepare.instrument(tracing::info_span!("prepare_attach")));
+        Ok(Preparing(task))
+    }
+
+    /// The attach `preparing` gets, once nvim has answered within `limit`; a zero `limit` only checks. Once this
+    /// has returned `Some`, `preparing` is spent.
+    pub fn poll_attach(
+        &mut self,
+        preparing: &mut Preparing,
+        limit: Duration,
+    ) -> Option<rootcause::Result<Attach>> {
+        let joined = self
+            .runtime
+            .block_on(async { tokio::time::timeout(limit, &mut preparing.0).await })
+            .ok()?;
+        let prepared = match joined {
+            Err(err) => return Some(Err(report!("getting nvim ready for a UI: {err}"))),
+            Ok(prepared) => prepared,
+        };
+        Some(prepared.map(|prepared| {
+            if prepared.set_up
+                && let Some(session) = &mut self.session
+            {
+                session.set_up = true;
+            }
+            prepared.attach
+        }))
     }
 
     /// Where nvim's cursor is, when it is in a file. In a buffer with unsaved changes, the line is mapped to
     /// the file on disk.
+    #[tracing::instrument(skip_all)]
     pub fn place(&mut self) -> rootcause::Result<Option<Cursor>> {
         match self.lua("return require('gzy').place()", Vec::new())? {
             Value::Nil => Ok(None),
@@ -337,6 +437,7 @@ impl Server {
 
     /// Stops nvim, discarding unsaved changes. A server that has not finished starting is closed instead, as
     /// it cannot hold any.
+    #[tracing::instrument(skip_all)]
     pub fn quit(&mut self) {
         let stop = if self.started() {
             Stop::Quit
@@ -356,6 +457,7 @@ impl Server {
     /// Asks nvim to load, unlisted and unshown, the first file of each filetype among `paths` that loads cleanly,
     /// so their LSP clients start before any `e`. nvim loads them after answering. Asked once per nvim, even when
     /// the request fails, so a failure is not retried on every frame.
+    #[tracing::instrument(skip_all, fields(paths = paths.len()))]
     pub fn warm(&mut self, paths: &[PathBuf]) -> rootcause::Result<()> {
         if let Some(session) = &mut self.session {
             session.warmed = true;
@@ -377,6 +479,7 @@ impl Server {
     }
 
     /// Runs Lua in nvim, where `args` are `...`.
+    #[tracing::instrument(name = "nvim_lua", skip_all, fields(code = %code))]
     pub(crate) fn lua(&mut self, code: &str, args: Vec<Value>) -> rootcause::Result<Value> {
         let Some(session) = &self.session else {
             bail!("nvim has stopped");
@@ -444,6 +547,7 @@ impl Startup {
 impl Session {
     /// Spawns `nvim --embed --headless` in `root`, then loads gzy's helpers and waits for VimEnter in the
     /// background.
+    #[tracing::instrument(name = "nvim_spawn", skip_all)]
     fn spawn(runtime: &Runtime, root: &Path, config: Config) -> rootcause::Result<Self> {
         let mut command = tokio::process::Command::new("nvim");
         command
@@ -463,6 +567,15 @@ impl Session {
         let events = Events {
             entered: entered.clone(),
             lsp: lsp_sender,
+            trace: tracing::dispatcher::get_default(tracing::Dispatch::clone),
+        };
+        // Only a trace shows a stall, so nvim is spared the checks otherwise. Not `tracing::enabled!`, whose cached
+        // callsite interest can miss a dispatcher scoped to this thread while other threads use none.
+        let watch = if events.trace.is::<tracing::subscriber::NoSubscriber>() {
+            "local chan = ...; require('gzy').watch_lsp(chan); require('gzy').notify_entered(chan)"
+        } else {
+            "local chan = ...; require('gzy').watch_lsp(chan); require('gzy').watch_stalls(chan); \
+             require('gzy').notify_entered(chan)"
         };
         let (nvim, io, child) = runtime
             .block_on(new_child_cmd(&mut command, events))
@@ -481,7 +594,6 @@ impl Session {
                     .into_iter()
                     .next()
                     .unwrap_or(Value::Nil);
-                let watch = "local chan = ...; require('gzy').watch_lsp(chan); require('gzy').notify_entered(chan)";
                 nvim.exec_lua(watch, vec![channel])
                     .await
                     .map_err(|err| report!("{err}"))?;
@@ -618,7 +730,8 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::{test_support::TempDir, trace::Trace};
+    use tracing_subscriber::layer::SubscriberExt;
 
     fn started_server(dir: &Path) -> Server {
         let mut server = Server::start(dir, Config::Clean).unwrap();
@@ -636,6 +749,14 @@ mod tests {
             assert!(Instant::now() < deadline, "nvim never showed a file");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Gets nvim ready for a UI, as a switch does.
+    fn prepare(server: &mut Server, edit: Option<&Edit>) -> rootcause::Result<Attach> {
+        let mut preparing = server.prepare_attach(edit)?;
+        server
+            .poll_attach(&mut preparing, Duration::from_secs(30))
+            .unwrap_or_else(|| Err(report!("nvim did not answer within 30s")))
     }
 
     fn lua_string(server: &mut Server, code: &str) -> String {
@@ -1026,7 +1147,7 @@ mod tests {
         server.warm(std::slice::from_ref(&path)).unwrap();
         wait_for_lua(&mut server, LOADED, &path);
 
-        server.prepare_attach(Some(&file(&path))).unwrap();
+        prepare(&mut server, Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
 
         assert_eq!(place_in_file(&mut server).place, Place { path, line: 3 });
@@ -1054,7 +1175,7 @@ mod tests {
             notified,
             vec![Value::Binary(path.as_os_str().as_bytes().to_vec())],
         );
-        server.prepare_attach(None).unwrap();
+        prepare(&mut server, None).unwrap();
         server.attach_test_ui().unwrap();
 
         assert_eq!(before_ui.unwrap(), Value::Boolean(false));
@@ -1112,7 +1233,7 @@ mod tests {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
 
-        let attach = server.prepare_attach(None).unwrap();
+        let attach = prepare(&mut server, None).unwrap();
 
         let rhs = lua_string(&mut server, "return vim.fn.maparg('<leader>gg', 'n')");
         assert_eq!((rhs.as_str(), attach.notices), ("<Cmd>detach<CR>", vec![]));
@@ -1127,7 +1248,7 @@ mod tests {
         let record = "_G.gzy_closed = {} vim.api.nvim_create_autocmd('WinClosed', { callback = function(args)
             table.insert(_G.gzy_closed, args.match) end })";
         server.lua(record, Vec::new()).unwrap();
-        server.prepare_attach(Some(&file(&path))).unwrap();
+        prepare(&mut server, Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
         let win = lua_string(
             &mut server,
@@ -1151,11 +1272,113 @@ mod tests {
             .lua("vim.keymap.set('n', '<leader>gg', '<Nop>')", Vec::new())
             .unwrap();
 
-        let first = server.prepare_attach(None).unwrap().notices;
-        let second = server.prepare_attach(None).unwrap().notices;
+        let first = prepare(&mut server, None).unwrap().notices;
+        let second = prepare(&mut server, None).unwrap().notices;
 
         let notice = "<leader>gg was mapped in your nvim config; gzy maps it to :detach";
         assert_eq!((first, second), (vec![notice.to_owned()], vec![]));
+    }
+
+    #[test]
+    fn a_set_up_gzy_never_heard_back_from_does_not_take_its_own_leader_gg_for_the_users() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        // As a switch cancelled while nvim was busy leaves it: the set-up ran once nvim got to it.
+        server
+            .lua("require('gzy').set_up(...)", vec![QUIT_LUA.into()])
+            .unwrap();
+
+        let notices = prepare(&mut server, None).unwrap().notices;
+
+        assert_eq!(notices, Vec::<String>::new());
+    }
+
+    #[test]
+    fn zq_after_a_repeated_set_up_still_detaches_rather_than_stopping_nvim() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let mut server = started_server(dir.path());
+        // As a switch cancelled after nvim ran the set-up leaves it: the next switch sets up again.
+        server
+            .lua("require('gzy').set_up(...)", vec![QUIT_LUA.into()])
+            .unwrap();
+        prepare(&mut server, Some(&file(&path))).unwrap();
+        server.attach_test_ui().unwrap();
+
+        // In one request, as the detach that follows closes this channel, which the test UI shares.
+        let answer = server.lua(
+            "vim.api.nvim_buf_set_lines(0, 0, 1, false, { 'changed' })
+            vim.api.nvim_feedkeys('ZQ', 'x', false)
+            return 'running'",
+            Vec::new(),
+        );
+
+        assert_eq!(
+            answer.map_err(|report| report.to_string()),
+            Ok(Value::from("running"))
+        );
+    }
+
+    #[test]
+    fn an_nvim_busy_past_the_request_timeout_still_gets_ready_for_a_ui() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        let busy = (REQUEST_TIMEOUT + Duration::from_secs(1)).as_millis();
+        server
+            .lua(
+                &format!("vim.schedule(function() vim.uv.sleep({busy}) end)"),
+                Vec::new(),
+            )
+            .unwrap();
+
+        let attach = prepare(&mut server, None);
+
+        assert!(attach.is_ok(), "{:?}", attach.err());
+    }
+
+    #[test]
+    fn a_stall_in_nvim_is_traced_with_the_files_read_during_it() {
+        let dir = TempDir::new();
+        let path = five_lines(&dir);
+        let traces = TempDir::new();
+        let (trace, layer) = Trace::create(traces.path()).unwrap();
+
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let written = tracing::subscriber::with_default(subscriber, || {
+            let mut server = started_server(dir.path());
+            let block = "local path = ... vim.schedule(function() vim.cmd.edit(vim.fn.fnameescape(path)) \
+                         vim.uv.sleep(400) end)";
+            server
+                .lua(block, vec![path.to_str().unwrap().into()])
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let written = trace.written();
+                if written.contains("nvim_stall") || Instant::now() > deadline {
+                    return written;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+
+        let stall = written
+            .lines()
+            .find(|line| line.contains("nvim_stall"))
+            .unwrap_or_else(|| panic!("no stall in {written}"));
+        assert!(
+            stall.contains("BufReadPost") && stall.contains("five.txt"),
+            "{stall}"
+        );
+    }
+
+    #[test]
+    fn nothing_in_nvim_watches_for_stalls_when_not_tracing() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+
+        let watching = "return tostring(pcall(vim.api.nvim_get_autocmds, { group = 'gzy_stall' }))";
+
+        assert_eq!(lua_string(&mut server, watching), "false");
     }
 
     #[test]
@@ -1164,7 +1387,7 @@ mod tests {
         let path = five_lines(&dir);
         let mut server = started_server(dir.path());
 
-        server.prepare_attach(Some(&file(&path))).unwrap();
+        prepare(&mut server, Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
 
         assert_eq!(place_in_file(&mut server).place, Place { path, line: 1 });
@@ -1180,7 +1403,7 @@ mod tests {
             .lua(leave, vec![path.to_str().unwrap().into()])
             .unwrap();
 
-        server.prepare_attach(Some(&file(&path))).unwrap();
+        prepare(&mut server, Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
 
         assert_eq!(place_in_file(&mut server).place.line, 4);
@@ -1200,7 +1423,7 @@ mod tests {
             path,
             line: Some(line),
         };
-        server.prepare_attach(Some(&edit)).unwrap();
+        prepare(&mut server, Some(&edit)).unwrap();
         server.attach_test_ui().unwrap();
 
         place_in_file(&mut server).place.line
@@ -1227,7 +1450,7 @@ mod tests {
             .lua(edit, vec![path.to_str().unwrap().into()])
             .unwrap();
 
-        server.prepare_attach(Some(&file(&path))).unwrap();
+        prepare(&mut server, Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
 
         let landed = place_in_file(&mut server).place.line;
@@ -1250,7 +1473,7 @@ mod tests {
                            vim.api.nvim_exec_autocmds('FileType', { buffer = args.buf }) end })";
         server.lua(lazy_loader, Vec::new()).unwrap();
 
-        server.prepare_attach(Some(&file(&path))).unwrap();
+        prepare(&mut server, Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
         place_in_file(&mut server);
 
@@ -1274,7 +1497,7 @@ mod tests {
                       callback = function() table.insert(_G.gzy_edits, vim.api.nvim_buf_get_name(0)) end })";
         server.lua(record, Vec::new()).unwrap();
 
-        server.prepare_attach(Some(&file(&path))).unwrap();
+        prepare(&mut server, Some(&file(&path))).unwrap();
         server.attach_test_ui().unwrap();
         place_in_file(&mut server);
 
@@ -1287,9 +1510,7 @@ mod tests {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
 
-        server
-            .prepare_attach(Some(&file(&five_lines(&dir))))
-            .unwrap();
+        prepare(&mut server, Some(&file(&five_lines(&dir)))).unwrap();
         server.attach_test_ui().unwrap();
         place_in_file(&mut server);
 
@@ -1303,9 +1524,7 @@ mod tests {
     fn an_edit_whose_ui_left_before_it_ran_is_dropped() {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
-        server
-            .prepare_attach(Some(&file(&five_lines(&dir))))
-            .unwrap();
+        prepare(&mut server, Some(&file(&five_lines(&dir)))).unwrap();
 
         // UIEnter with no UI left attached; vim.wait runs the scheduled edit.
         let enter =
@@ -1320,9 +1539,7 @@ mod tests {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
         server.attach_test_ui().unwrap();
-        server
-            .prepare_attach(Some(&file(&five_lines(&dir))))
-            .unwrap();
+        prepare(&mut server, Some(&file(&five_lines(&dir)))).unwrap();
 
         let supersede = "vim.api.nvim_exec_autocmds('UIEnter', {}) require('gzy').prepare_attach(nil) \
                          vim.wait(100, function() return false end)";

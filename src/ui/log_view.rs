@@ -15,6 +15,7 @@ use crate::{
 };
 
 impl App {
+    #[tracing::instrument(skip_all)]
     pub(super) fn render_log(&mut self, frame: &mut Frame, area: Rect) {
         if self.log.files.is_some() {
             return self.render_commit_files(frame, area);

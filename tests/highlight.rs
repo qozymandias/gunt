@@ -49,7 +49,12 @@ const SHEBANG: &str = "#!/usr/bin/env lua\nlocal answer = 42\nprint(answer)\n";
 fn started_server() -> (Server, OsString) {
     let mut server = Server::start(&std::env::temp_dir(), Config::Clean).unwrap();
     server.wait_started(Duration::from_secs(10)).unwrap();
-    let address = server.prepare_attach(None).unwrap().server_name;
+    let mut preparing = server.prepare_attach(None).unwrap();
+    let address = server
+        .poll_attach(&mut preparing, Duration::from_secs(10))
+        .unwrap()
+        .unwrap()
+        .server_name;
     (server, address)
 }
 

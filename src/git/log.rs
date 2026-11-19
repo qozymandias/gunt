@@ -42,7 +42,12 @@ pub struct Changes {
 impl History {
     /// The first `pages` pages of `HEAD`'s history.
     pub fn read(repo: &Repo, pages: usize) -> rootcause::Result<Self> {
-        let head = repo.head()?;
+        Self::read_at(repo, repo.head()?, pages)
+    }
+
+    /// The first `pages` pages of `head`'s history, as `Repo::head` read it.
+    #[tracing::instrument(name = "history_read", skip_all)]
+    pub fn read_at(repo: &Repo, head: Option<String>, pages: usize) -> rootcause::Result<Self> {
         let mut history = Self {
             complete: head.is_none(),
             head,
@@ -75,6 +80,11 @@ impl History {
         self.complete
     }
 
+    /// The commit the history walks from; `None` while the branch has no commits.
+    pub fn head(&self) -> Option<&str> {
+        self.head.as_deref()
+    }
+
     /// Pages read so far, counting a part-filled one; at least one.
     pub fn pages(&self) -> usize {
         self.commits.len().div_ceil(PAGE).max(1)
@@ -88,6 +98,7 @@ impl History {
 
 impl Repo {
     /// The files the commit with the full id `commit` changed, renames paired.
+    #[tracing::instrument(skip_all)]
     pub fn changes(&self, commit: &str) -> rootcause::Result<Changes> {
         let base = match self.first_parent(commit)? {
             Some(parent) => parent,
@@ -125,7 +136,7 @@ impl Repo {
     }
 
     /// `HEAD`'s commit id; `None` while its branch has no commits.
-    fn head(&self) -> rootcause::Result<Option<String>> {
+    pub(crate) fn head(&self) -> rootcause::Result<Option<String>> {
         // Not peeled with ^{commit}: that exits 1 for a missing object too, which would read as an empty history.
         // Unpeeled, only an unborn branch exits 1, and a HEAD naming a missing object fails in `log` instead.
         let output = self

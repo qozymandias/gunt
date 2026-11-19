@@ -2,10 +2,11 @@
 //! apply.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
+    io::Write,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
 };
 
 use rootcause::prelude::*;
@@ -14,18 +15,22 @@ use crate::version::Version;
 
 pub mod diff;
 pub mod log;
+pub mod patch;
 pub mod stage;
 pub mod status;
 
 /// A work tree, identified by its top-level directory.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Repo {
     root: PathBuf,
+    /// The user's own `GIT_OPTIONAL_LOCKS` as gzy started, which `IndexWrite::Save` restores.
+    optional_locks: Option<OsString>,
 }
 
 impl Repo {
     /// The repository containing `path`; fails with `not a git repository: <path>` outside one, or when the
     /// installed git is older than gzy supports.
+    #[tracing::instrument(skip_all)]
     pub fn discover(path: &Path) -> rootcause::Result<Self> {
         Version::check_git(&Command::new("git").arg("version").run(&[0])?)?;
         let output = Command::new("git")
@@ -46,7 +51,17 @@ impl Repo {
         let root = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
         Ok(Self {
             root: PathBuf::from(OsStr::from_bytes(root)),
+            optional_locks: std::env::var_os("GIT_OPTIONAL_LOCKS"),
         })
+    }
+
+    /// Replaces the inherited `GIT_OPTIONAL_LOCKS`, so a test does not depend on the shell it runs in.
+    #[cfg(test)]
+    pub(crate) fn with_optional_locks(self, value: Option<&str>) -> Self {
+        Self {
+            optional_locks: value.map(OsString::from),
+            ..self
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -56,15 +71,36 @@ impl Repo {
     /// A git command run in the root, with every pathspec taken literally so a selected path never expands as
     /// a glob or magic pathspec. Inherited variables that would override the flags gzy relies on are removed.
     fn git(&self) -> Command {
-        let mut command = Command::new("git");
+        self.git_with(Pathspecs::Literal)
+    }
+
+    /// `git()`, but under `IndexWrite::Save` a read may take `index.lock` to save what it refreshed, as git's
+    /// default (or the user's own `GIT_OPTIONAL_LOCKS`) allows.
+    fn git_writing(&self, index: IndexWrite) -> Command {
+        let mut command = self.git();
+        if index == IndexWrite::Save {
+            match &self.optional_locks {
+                Some(value) => command.env("GIT_OPTIONAL_LOCKS", value),
+                None => command.env_remove("GIT_OPTIONAL_LOCKS"),
+            };
+        }
         command
-            .arg("--literal-pathspecs")
+    }
+
+    fn git_with(&self, pathspecs: Pathspecs) -> Command {
+        let mut command = Command::new("git");
+        if pathspecs == Pathspecs::Literal {
+            command.arg("--literal-pathspecs");
+        }
+        command
             .arg("-C")
             .arg(&self.root)
-            // Any of these makes git refuse --literal-pathspecs.
+            // Any of these makes git refuse --literal-pathspecs, and the last two change what magic matches.
             .env_remove("GIT_GLOB_PATHSPECS")
             .env_remove("GIT_NOGLOB_PATHSPECS")
             .env_remove("GIT_ICASE_PATHSPECS")
+            // Turns every pathspec's magic off, as --literal-pathspecs does.
+            .env_remove("GIT_LITERAL_PATHSPECS")
             // Overrides -U3, which hunk targets depend on.
             .env_remove("GIT_DIFF_OPTS")
             // Stops reads such as status refreshing the index in the background and holding index.lock while
@@ -72,6 +108,25 @@ impl Repo {
             .env("GIT_OPTIONAL_LOCKS", "0");
         command
     }
+}
+
+/// How a git command reads its pathspecs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pathspecs {
+    /// Every pathspec is a literal path.
+    Literal,
+    /// Pathspec magic applies, so every path must carry its own `:(literal)`.
+    Magic,
+}
+
+/// Whether a read may write the index to save what it learnt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexWrite {
+    /// Never takes `index.lock`, so a git command the user runs at the same moment cannot fail on it.
+    Skip,
+    /// Saves refreshed stat data, so later reads stop rehashing files that were touched but not changed. A git
+    /// command the user runs during the write fails on `index.lock`.
+    Save,
 }
 
 /// GIT_OPTIONAL_LOCKS, which keeps status from taking index.lock, arrived in 2.15.
@@ -87,30 +142,74 @@ impl Version {
 trait CommandExt {
     /// Runs to completion and returns stdout when the exit code is one of `accept`.
     fn run(&mut self, accept: &[i32]) -> rootcause::Result<Vec<u8>>;
+
+    /// `run`, with `input` on stdin.
+    fn feed(&mut self, input: &[u8], accept: &[i32]) -> rootcause::Result<Vec<u8>>;
+
+    /// `run`, taking the finished process's output from `output`.
+    fn run_with(
+        &mut self,
+        accept: &[i32],
+        output: impl FnOnce(&mut Self) -> std::io::Result<Output>,
+    ) -> rootcause::Result<Vec<u8>>;
 }
 
 impl CommandExt for Command {
     fn run(&mut self, accept: &[i32]) -> rootcause::Result<Vec<u8>> {
+        self.run_with(accept, Command::output)
+    }
+
+    fn feed(&mut self, input: &[u8], accept: &[i32]) -> rootcause::Result<Vec<u8>> {
+        self.run_with(accept, |command| {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            // Writing all of stdin before reading any output only suits a command that reads all its input first,
+            // as git apply does (read_patch_file in git's apply.c); otherwise both pipes can fill.
+            let written = child
+                .stdin
+                .take()
+                .map_or(Ok(()), |mut stdin| stdin.write_all(input));
+            let output = child.wait_with_output()?;
+            // A command that exits before reading breaks the pipe; its own error says why.
+            match written {
+                Err(error) if output.status.success() => Err(error),
+                _ => Ok(output),
+            }
+        })
+    }
+
+    fn run_with(
+        &mut self,
+        accept: &[i32],
+        output: impl FnOnce(&mut Self) -> std::io::Result<Output>,
+    ) -> rootcause::Result<Vec<u8>> {
         let args = self
             .get_args()
             .map(OsStr::to_string_lossy)
             .collect::<Vec<_>>()
             .join(" ");
-        let output = self.output().context("spawning git").attach(args.clone())?;
+        // Messages and spans name only the subcommand: the full command line carries the repository path.
+        let mut takes_value = false;
+        let subcommand = self.get_args().find(|arg| {
+            let is_subcommand = !takes_value && !arg.as_bytes().starts_with(b"-");
+            takes_value = !takes_value && (*arg == "-C" || *arg == "-c");
+            is_subcommand
+        });
+        let subcommand = subcommand
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let _span = tracing::info_span!("git", subcommand = %subcommand).entered();
+        let output = output(self).context("spawning git").attach(args.clone())?;
         if !output
             .status
             .code()
             .is_some_and(|code| accept.contains(&code))
         {
-            // The message names only the subcommand, as it is shown in the status line; the full command
-            // line, which carries the repository path, goes in an attachment.
-            let mut takes_value = false;
-            let subcommand = self.get_args().find(|arg| {
-                let is_subcommand = !takes_value && !arg.as_bytes().starts_with(b"-");
-                takes_value = !takes_value && (*arg == "-C" || *arg == "-c");
-                is_subcommand
-            });
-            let subcommand = subcommand.unwrap_or_default().to_string_lossy();
+            // The full command line goes in an attachment, not the message shown in the status line.
             return Err(report!(
                 "git {subcommand} failed ({}): {}",
                 output.status,

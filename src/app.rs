@@ -1,6 +1,7 @@
 //! App state, the event loop and key dispatch. Rendering lives in `ui`.
 
 use std::{
+    collections::HashSet,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -14,14 +15,16 @@ use ratatui::{
 };
 
 use crate::{
+    diff_load::{DiffJob, DiffLoader},
     git::{
-        Repo,
+        IndexWrite, Repo,
         diff::{FileDiff, Hunk, Side},
         log::{Changes, Commit, History},
-        status::{Change, Entry, Status},
+        status::{Entry, File, Status},
     },
     nvim::{Edit, LspClient, Server},
     terminal::Shell,
+    tree::{Key, Node, Row, View},
 };
 
 /// How often the event loop checks for shell output while no event arrives: one frame at 60Hz.
@@ -40,11 +43,13 @@ pub struct App {
     pub(crate) pane: Pane,
     /// The selected hunk in `diff`, which `e` jumps to.
     pub(crate) hunk: usize,
-    pub(crate) unstaged: ListState,
-    pub(crate) staged: ListState,
+    pub(crate) files: FileList,
+    /// Tree or flat, for the Files list.
+    pub(crate) view: View,
     pub(crate) log: LogList,
-    /// The selected file's diff, or why it could not be shown; `None` when the focused list is empty.
-    pub(crate) diff: Option<Result<FileDiff, String>>,
+    /// What the diff pane shows: the last diff read, which a pending one replaces once read.
+    pub(crate) diff: Diff,
+    pub(crate) diff_load: DiffLoader,
     pub(crate) diff_scroll: usize,
     /// Rows the diff pane had, and rows the diff renders to, at the last draw; bounds half-page scrolling.
     pub(crate) diff_height: usize,
@@ -73,8 +78,31 @@ pub(crate) struct QuitPrompt {
 /// One of the lists in the left column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Focus {
-    Status(Side),
+    Files,
     Log,
+}
+
+/// The Files list's selected row, and the directories collapsed in it.
+#[derive(Default)]
+pub(crate) struct FileList {
+    pub(crate) state: ListState,
+    pub(crate) collapsed: HashSet<PathBuf>,
+}
+
+impl FileList {
+    /// Expands every collapsed directory above the file at `path`.
+    fn expand_to(&mut self, path: &std::path::Path) {
+        path.ancestors().skip(1).for_each(|dir| {
+            self.collapsed.remove(dir);
+        });
+    }
+
+    /// Collapses the directory at `path`, or expands it if collapsed.
+    fn toggle(&mut self, path: PathBuf) {
+        if !self.collapsed.remove(&path) {
+            self.collapsed.insert(path);
+        }
+    }
 }
 
 /// The log list: `HEAD`'s commits as far as read, or why they could not be.
@@ -101,11 +129,52 @@ impl CommitFiles {
         changes.files.get(self.state.selected()?)
     }
 
-    /// The selected file's diff; `None` when no file is selected.
-    fn diff(&self, repo: &Repo) -> Option<rootcause::Result<FileDiff>> {
+    /// The selected file's diff to read; `None` when no file is selected.
+    fn diff_job(&self) -> Option<DiffJob> {
         let changes = self.changes.as_ref().ok()?;
-        let entry = self.selected()?;
-        Some(repo.commit_diff(&changes.base, &self.commit.id, entry))
+        Some(DiffJob::Commit {
+            base: changes.base.clone(),
+            commit: self.commit.id.clone(),
+            entry: self.selected()?.clone(),
+        })
+    }
+}
+
+/// What the diff pane shows.
+#[derive(Debug)]
+pub(crate) enum Diff {
+    /// The selected file's diff, a section per side it changed on, or the open commit's selected file's; empty
+    /// when nothing is selected.
+    File(Vec<Section>),
+    /// Each file under the selected directory, collapsed ones too, in tree order, with its sections.
+    Dir {
+        path: PathBuf,
+        files: Vec<(File, Vec<Section>)>,
+    },
+}
+
+/// One side's diff of the selected file, or why it could not be shown.
+#[derive(Debug)]
+pub(crate) struct Section {
+    /// `None` for a commit's file.
+    pub(crate) side: Option<Side>,
+    pub(crate) diff: Result<FileDiff, String>,
+}
+
+impl Section {
+    pub(crate) fn new(side: Option<Side>, diff: rootcause::Result<FileDiff>) -> Self {
+        Self {
+            side,
+            diff: diff.map_err(|report| report.format_current_context().to_string()),
+        }
+    }
+
+    /// Its hunks; none when it failed.
+    pub(crate) fn hunks(&self) -> &[Hunk] {
+        match &self.diff {
+            Ok(diff) => diff.hunks(),
+            Err(_) => &[],
+        }
     }
 }
 
@@ -150,35 +219,33 @@ pub enum Flow {
 impl App {
     /// Starts `shell_command` in the terminal pane. A shell that fails to start leaves the pane showing why;
     /// the rest of gzy works without it.
+    #[tracing::instrument(skip_all)]
     pub fn new(
         repo: Repo,
         server: Server,
         shell_command: CommandBuilder,
     ) -> rootcause::Result<Self> {
         let status = repo.status()?;
-        let focus = if status.unstaged.is_empty() && !status.staged.is_empty() {
-            Focus::Status(Side::Staged)
-        } else {
-            Focus::Status(Side::Unstaged)
-        };
+        let diff_load = DiffLoader::spawn(repo.clone())?;
         // The first draw resizes the shell to the pane.
         let shell_size = Size::new(80, 24);
         let mut app = Self {
             repo,
             server,
             status: Status::default(),
-            focus,
+            focus: Focus::Files,
             pane: Pane::Files,
             hunk: 0,
-            unstaged: ListState::default(),
-            staged: ListState::default(),
+            files: FileList::default(),
+            view: View::Tree,
             log: LogList {
                 history: Ok(History::default()),
                 state: ListState::default(),
                 height: 0,
                 files: None,
             },
-            diff: None,
+            diff: Diff::File(vec![]),
+            diff_load,
             diff_scroll: 0,
             diff_height: 0,
             diff_rows: 0,
@@ -200,7 +267,7 @@ impl App {
     /// Events are polled on this thread: a background stdin reader would steal keys from the nvim client that
     /// takes the terminal on `e`.
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> rootcause::Result<()> {
-        terminal.draw(|frame| self.render(frame))?;
+        self.draw(terminal)?;
         loop {
             let flow = if event::poll(FRAME)? {
                 match event::read()?.as_key_press_event() {
@@ -209,9 +276,15 @@ impl App {
                 }
             } else {
                 let exited = self.tick(Instant::now());
+                let diff = self.poll_diff();
                 let warm = self.warm_lsp();
                 let lsp = self.update_lsp();
-                if exited || warm || lsp || self.shell.as_ref().is_ok_and(Shell::take_output) {
+                if exited
+                    || diff
+                    || warm
+                    || lsp
+                    || self.shell.as_ref().is_ok_and(Shell::take_output)
+                {
                     Flow::Continue
                 } else {
                     continue;
@@ -222,8 +295,18 @@ impl App {
                 Flow::Quit => return Ok(()),
                 Flow::Switch(edit) => self.switch(terminal, edit)?,
             }
-            terminal.draw(|frame| self.render(frame))?;
+            // Note: while keys arrive faster than a frame the idle branch never runs, so a diff read meanwhile is
+            // taken here.
+            self.poll_diff();
+            self.draw(terminal)?;
         }
+    }
+
+    /// Renders a frame and writes what changed to the terminal.
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn draw(&mut self, terminal: &mut DefaultTerminal) -> rootcause::Result<()> {
+        terminal.draw(|frame| self.render(frame))?;
+        Ok(())
     }
 
     pub fn handle(&mut self, key: KeyEvent) -> Flow {
@@ -231,6 +314,7 @@ impl App {
     }
 
     /// Handles `key`, pressed at `now`.
+    #[tracing::instrument(skip_all, fields(key = tracing::field::Empty))]
     pub(crate) fn handle_at(&mut self, key: KeyEvent, now: Instant) -> Flow {
         self.message = None;
         if self.quit_prompt.is_some() {
@@ -240,6 +324,8 @@ impl App {
             self.type_key(key, now);
             return Flow::Continue;
         }
+        // Recorded only here, as a key bound for the shell may be part of a password.
+        tracing::Span::current().record("key", tracing::field::display(key.code));
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match (self.pane, key.code) {
             (_, KeyCode::Char('c')) if ctrl => return self.quit(None),
@@ -255,6 +341,7 @@ impl App {
             (Pane::Files, KeyCode::Enter) => self.enter(),
             (Pane::Files, KeyCode::Esc) if self.focus == Focus::Log => self.close_commit(),
             (Pane::Files, KeyCode::Char(' ')) => self.toggle_stage(),
+            (Pane::Files, KeyCode::Char('`')) if self.focus != Focus::Log => self.toggle_view(),
             (Pane::Diff, KeyCode::Char('j') | KeyCode::Down) => self.move_hunk(1),
             (Pane::Diff, KeyCode::Char('k') | KeyCode::Up) => self.move_hunk(-1),
             (Pane::Diff, KeyCode::Esc) => self.pane = Pane::Files,
@@ -306,18 +393,21 @@ impl App {
         true
     }
 
-    /// Once nvim has started, asks it to load the changed files that start their LSP clients, unstaged first.
-    /// Returns whether that failed, which shows in the message line.
+    /// Once nvim has started, asks it to load the changed files that start their LSP clients, those with an
+    /// unstaged change first. Returns whether that failed, which shows in the message line.
     pub(crate) fn warm_lsp(&mut self) -> bool {
         if !self.server.wants_warming() {
             return false;
         }
-        let paths = self
+        let (unstaged, staged) = self
             .status
-            .unstaged
+            .files
             .iter()
-            .chain(&self.status.staged)
-            .map(|entry| self.repo.root().join(&entry.path))
+            .partition::<Vec<_>, _>(|file| file.unstaged.is_some());
+        let paths = unstaged
+            .into_iter()
+            .chain(staged)
+            .map(|file| self.repo.root().join(&file.path))
             .collect::<Vec<_>>();
         let Err(report) = self.server.warm(&paths) else {
             return false;
@@ -427,33 +517,81 @@ impl App {
         }
     }
 
-    pub(crate) fn entries(&self, side: Side) -> &[Entry] {
-        match side {
-            Side::Unstaged => &self.status.unstaged,
-            Side::Staged => &self.status.staged,
-        }
+    /// The Files list's visible rows.
+    pub(crate) fn rows(&self) -> Vec<Row> {
+        self.view.rows(&self.status.files, &self.files.collapsed)
     }
 
-    pub(crate) fn list(&self, side: Side) -> &ListState {
-        match side {
-            Side::Unstaged => &self.unstaged,
-            Side::Staged => &self.staged,
-        }
-    }
-
-    pub(crate) fn list_mut(&mut self, side: Side) -> &mut ListState {
-        match side {
-            Side::Unstaged => &mut self.unstaged,
-            Side::Staged => &mut self.staged,
-        }
-    }
-
-    /// The selected entry in the focused list; `None` in the log.
-    pub(crate) fn selected(&self) -> Option<&Entry> {
-        let Focus::Status(side) = self.focus else {
+    /// The Files list's selected row; `None` in the log.
+    pub(crate) fn selected_row(&self) -> Option<Row> {
+        if self.focus != Focus::Files {
             return None;
+        }
+        let index = self.files.state.selected()?;
+        self.rows().into_iter().nth(index)
+    }
+
+    /// The Files list's selected file; `None` in the log or on a directory.
+    pub(crate) fn selected(&self) -> Option<&File> {
+        match self.selected_row()?.node {
+            Node::File(index) => self.status.files.get(index),
+            Node::Dir { .. } => None,
+        }
+    }
+
+    /// The Files list's selected row, as a key that finds it again.
+    pub(crate) fn selected_key(&self) -> Option<Key> {
+        let index = self.files.state.selected()?;
+        self.rows().get(index)?.key(&self.status.files)
+    }
+
+    /// Selects `key`'s row where it is a row, else the row at `index` clamped to the list.
+    fn reselect(&mut self, key: Option<Key>, index: usize) {
+        let rows = self.rows();
+        let found = key.and_then(|key| {
+            rows.iter()
+                .position(|row| row.key(&self.status.files).as_ref() == Some(&key))
+        });
+        let selected = (!rows.is_empty()).then(|| found.unwrap_or(index.min(rows.len() - 1)));
+        self.files.state.select(selected);
+    }
+
+    /// The row of the file at `path`, expanding its collapsed directories first.
+    pub(crate) fn reveal(&mut self, path: &std::path::Path) -> Option<usize> {
+        self.files.expand_to(path);
+        let key = Some(Key::File(path.to_owned()));
+        self.rows()
+            .iter()
+            .position(|row| row.key(&self.status.files) == key)
+    }
+
+    /// Switches the Files list between tree and flat, keeping the selected file. A selected directory gives way
+    /// to its first file in tree order, and a file's collapsed directories expand.
+    fn toggle_view(&mut self) {
+        let index = self.files.state.selected().unwrap_or(0);
+        let key = match self.selected_key() {
+            Some(Key::Dir(path)) => self.first_file(&path),
+            key => key,
         };
-        self.entries(side).get(self.list(side).selected()?)
+        self.view = match self.view {
+            View::Tree => View::Flat,
+            View::Flat => View::Tree,
+        };
+        if let (View::Tree, Some(Key::File(path))) = (self.view, &key) {
+            self.files.expand_to(path);
+        }
+        self.reselect(key, index);
+        self.reload_diff();
+    }
+
+    /// The first file under the directory at `dir` in the fully expanded tree.
+    fn first_file(&self, dir: &std::path::Path) -> Option<Key> {
+        let files = &self.status.files;
+        let rows = View::Tree.rows(files, &HashSet::new());
+        rows.iter()
+            .skip_while(|row| row.key(files) != Some(Key::Dir(dir.to_owned())))
+            .find(|row| matches!(row.node, Node::File(_)))?
+            .key(files)
     }
 
     /// The selected commit in the log.
@@ -468,9 +606,14 @@ impl App {
     }
 
     /// Lists the selected commit's files in place of the log; in any other list, selects the diff's hunks.
+    #[tracing::instrument(skip_all)]
     fn enter(&mut self) {
         let commit = match (self.focus, &self.log.files) {
             (Focus::Log, None) => self.selected_commit().cloned(),
+            (Focus::Files, _) => match self.selected_row().map(|row| row.node) {
+                Some(Node::Dir { path, .. }) => return self.files.toggle(path),
+                _ => return self.focus_diff(),
+            },
             _ => return self.focus_diff(),
         };
         let Some(commit) = commit else {
@@ -500,9 +643,9 @@ impl App {
 
     fn move_selection(&mut self, delta: isize) {
         match (self.focus, &mut self.log.files) {
-            (Focus::Status(side), _) => {
-                let len = self.entries(side).len();
-                if Self::step(self.list_mut(side), len, delta) {
+            (Focus::Files, _) => {
+                let len = self.rows().len();
+                if Self::step(&mut self.files.state, len, delta) {
                     self.reload_diff();
                 }
             }
@@ -555,20 +698,15 @@ impl App {
         }
     }
 
-    /// Tab order: unstaged list, staged list, log, terminal. In the diff pane, Tab swaps the diff's side.
+    /// Tab order: Files list, log, terminal.
     fn cycle_pane(&mut self, cycle: Cycle) {
-        use Side::{Staged, Unstaged};
         let (pane, focus) = match (cycle, self.pane, self.focus) {
-            (Cycle::Next, Pane::Terminal(_), _) => (Pane::Files, Focus::Status(Unstaged)),
-            (Cycle::Next, pane, Focus::Status(Unstaged)) => (pane, Focus::Status(Staged)),
-            (Cycle::Next, _, Focus::Status(Staged)) => (Pane::Files, Focus::Log),
+            (Cycle::Next, Pane::Terminal(_), _) => (Pane::Files, Focus::Files),
+            (Cycle::Next, _, Focus::Files) => (Pane::Files, Focus::Log),
             (Cycle::Next, _, Focus::Log) => (Pane::Terminal(Keys::Gzy), Focus::Log),
             (Cycle::Previous, Pane::Terminal(_), _) => (Pane::Files, Focus::Log),
-            (Cycle::Previous, _, Focus::Log) => (Pane::Files, Focus::Status(Staged)),
-            (Cycle::Previous, pane, Focus::Status(Staged)) => (pane, Focus::Status(Unstaged)),
-            (Cycle::Previous, _, Focus::Status(Unstaged)) => {
-                (Pane::Terminal(Keys::Gzy), Focus::Status(Unstaged))
-            }
+            (Cycle::Previous, _, Focus::Log) => (Pane::Files, Focus::Files),
+            (Cycle::Previous, _, Focus::Files) => (Pane::Terminal(Keys::Gzy), Focus::Files),
         };
         self.pane = pane;
         if focus != self.focus {
@@ -577,23 +715,45 @@ impl App {
         }
     }
 
-    /// The selected file's hunks; none while its diff is missing or failed.
-    pub(crate) fn hunks(&self) -> &[Hunk] {
+    /// The selected file's hunks, across its sections.
+    pub(crate) fn hunks(&self) -> impl Iterator<Item = &Hunk> {
+        self.sections().iter().flat_map(Section::hunks)
+    }
+
+    /// The selected file's sections; none for a directory, whose diff has no hunk keys.
+    pub(crate) fn sections(&self) -> &[Section] {
         match &self.diff {
-            Some(Ok(diff)) => diff.hunks(),
-            _ => &[],
+            Diff::File(sections) => sections,
+            Diff::Dir { .. } => &[],
+        }
+    }
+
+    /// Shows the pending diff once read; whether it was, so needs drawing.
+    pub(crate) fn poll_diff(&mut self) -> bool {
+        self.diff_load
+            .poll()
+            .map(|diff| self.show_diff(diff))
+            .is_some()
+    }
+
+    /// Shows the pending diff, waiting for it, for keys that act on its hunks.
+    pub(crate) fn settle_diff(&mut self) {
+        if let Some(diff) = self.diff_load.settle() {
+            self.show_diff(diff);
         }
     }
 
     fn focus_diff(&mut self) {
-        if !self.hunks().is_empty() {
+        self.settle_diff();
+        if self.hunks().next().is_some() {
             self.pane = Pane::Diff;
             self.scroll_to_hunk();
         }
     }
 
     fn move_hunk(&mut self, delta: isize) {
-        let last = self.hunks().len().saturating_sub(1);
+        self.settle_diff();
+        let last = self.hunks().count().saturating_sub(1);
         self.hunk = self.hunk.saturating_add_signed(delta).min(last);
         self.scroll_to_hunk();
     }
@@ -608,31 +768,42 @@ impl App {
         };
     }
 
-    /// Stages the selected unstaged file, or unstages the selected staged one, then refreshes. A failure is
-    /// shown in the status line and leaves the lists as they were.
+    /// Stages the selected file in full when it has an unstaged change, else unstages it, then refreshes. A
+    /// failure is shown in the status line and leaves the list as it was.
+    #[tracing::instrument(skip_all)]
     fn toggle_stage(&mut self) {
-        let (Focus::Status(side), Some(entry)) = (self.focus, self.selected()) else {
+        let Some(file) = self.selected() else {
             return;
         };
-        let result = match side {
-            Side::Unstaged => self.repo.stage(entry),
-            Side::Staged => self.repo.unstage(entry),
+        let result = match file.unstaged {
+            Some(_) => self.repo.stage_file(file),
+            None => self.repo.unstage_file(file),
         };
         match result {
-            Ok(()) => self.refresh(),
+            // Note: staging cannot move HEAD, so the log is left alone; a commit made elsewhere shows on the next
+            // refresh.
+            Ok(()) => self.refresh_status(IndexWrite::Skip),
             Err(report) => self.message = Some(report.format_current_context().to_string()),
         }
     }
 
     /// Re-reads status and the log, keeping each list on the same file or commit where it still exists. On a
-    /// status failure the last status stays on screen and the status line says why.
+    /// status failure the last status stays on screen and the status line says why. Status saves what it
+    /// refreshed into the index, as these refreshes follow edits made outside gzy.
+    #[tracing::instrument(skip_all)]
     pub(crate) fn refresh(&mut self) {
         self.refresh_log();
-        let before = self.selected().map(|entry| entry.path.clone());
-        match self.repo.status() {
+        self.refresh_status(IndexWrite::Save);
+    }
+
+    /// Re-reads status and the selected row's diff, keeping the same row selected where it still exists.
+    #[tracing::instrument(skip_all)]
+    fn refresh_status(&mut self, index: IndexWrite) {
+        let before = self.selected_key();
+        match self.repo.status_with(index) {
             Ok(status) => {
                 self.apply_status(status);
-                if self.selected().map(|entry| &entry.path) != before.as_ref() {
+                if self.focus == Focus::Files && self.selected_key() != before {
                     self.diff_scroll = 0;
                     self.hunk = 0;
                 }
@@ -643,11 +814,20 @@ impl App {
     }
 
     /// Re-reads the log from the current `HEAD`, as many pages as were read, and one more if the selected
-    /// commit is not among them. The selected commit stays selected, else the top one is.
+    /// commit is not among them. The selected commit stays selected, else the top one is. An unmoved `HEAD`
+    /// keeps the history already read.
+    #[tracing::instrument(skip_all)]
     fn refresh_log(&mut self) {
+        let head = self.repo.head();
+        if let (Ok(head), Ok(history)) = (&head, &self.log.history)
+            && history.head() == head.as_deref()
+        {
+            return;
+        }
         let selected = self.selected_commit().map(|commit| commit.id.clone());
         let pages = self.log.history.as_ref().map_or(1, History::pages);
-        let history = History::read(&self.repo, pages).and_then(|mut history| {
+        let history = head.and_then(|head| History::read_at(&self.repo, head, pages));
+        let history = history.and_then(|mut history| {
             if selected
                 .as_ref()
                 .is_some_and(|id| history.position(id).is_none())
@@ -688,43 +868,82 @@ impl App {
         });
     }
 
-    /// Replaces the status. Each list keeps its selected path if it is still listed, else the same index,
+    /// Replaces the status. Each list keeps its selected row if it is still listed, else the same index,
     /// clamped to the new length.
     fn apply_status(&mut self, status: Status) {
-        let reselect = |state: &mut ListState, old: &[Entry], new: &[Entry]| {
-            let index = state.selected().unwrap_or(0);
-            let path = old.get(index).map(|entry| &entry.path);
-            let kept = path.and_then(|path| new.iter().position(|entry| &entry.path == path));
-            state.select((!new.is_empty()).then(|| kept.unwrap_or(index.min(new.len() - 1))));
-        };
-        reselect(&mut self.unstaged, &self.status.unstaged, &status.unstaged);
-        reselect(&mut self.staged, &self.status.staged, &status.staged);
+        let index = self.files.state.selected().unwrap_or(0);
+        let key = self.selected_key();
         self.status = status;
+        self.forget_lost_directories();
+        self.reselect(key, index);
     }
 
-    /// Loads the selected file's diff, keeping the hunk selection within it. Keys in the diff pane go back to
-    /// the file list when it has no hunks to select.
+    /// Drops collapsed paths that are no longer a directory row, so one that comes back returns expanded.
+    fn forget_lost_directories(&mut self) {
+        let files = &self.status.files;
+        let directories = View::Tree
+            .rows(files, &HashSet::new())
+            .iter()
+            .filter_map(|row| match row.key(files) {
+                Some(Key::Dir(path)) => Some(path),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        self.files
+            .collapsed
+            .retain(|path| directories.contains(path));
+    }
+
+    /// Asks for the selected file's or directory's diff, which shows once read; with nothing selected the diff
+    /// empties at once.
+    #[tracing::instrument(skip_all)]
     pub(crate) fn load_diff(&mut self) {
-        let diff = match (self.focus, &self.log.files) {
-            (Focus::Status(side), _) => self.selected().map(|entry| self.diff_of(side, entry)),
-            (Focus::Log, Some(files)) => files.diff(&self.repo),
+        match self.diff_job() {
+            Some(job) => self.diff_load.load(job),
+            None => {
+                self.diff_load.cancel();
+                self.show_diff(Diff::File(vec![]));
+            }
+        }
+    }
+
+    /// The diff to read for the selected row, or the open commit's selected file.
+    fn diff_job(&self) -> Option<DiffJob> {
+        match (self.focus, &self.log.files) {
+            (Focus::Files, _) => match self.selected_row()?.node {
+                Node::Dir { path, .. } => Some(DiffJob::Dir {
+                    files: self.files_under(&path).into_iter().cloned().collect(),
+                    path,
+                }),
+                Node::File(_) => self.selected().cloned().map(DiffJob::File),
+            },
+            (Focus::Log, Some(files)) => files.diff_job(),
             (Focus::Log, None) => None,
-        };
-        self.diff =
-            diff.map(|diff| diff.map_err(|report| report.format_current_context().to_string()));
-        self.hunk = self.hunk.min(self.hunks().len().saturating_sub(1));
-        if self.pane == Pane::Diff && self.hunks().is_empty() {
+        }
+    }
+
+    /// Shows `diff`, keeping the hunk selection within it. Keys in the diff pane go back to the file list when it
+    /// has no hunks to select.
+    fn show_diff(&mut self, diff: Diff) {
+        self.diff = diff;
+        self.hunk = self.hunk.min(self.hunks().count().saturating_sub(1));
+        if self.pane == Pane::Diff && self.hunks().next().is_none() {
             self.pane = Pane::Files;
         }
     }
 
-    /// `entry`'s diff as listed on `side`.
-    pub(crate) fn diff_of(&self, side: Side, entry: &Entry) -> rootcause::Result<FileDiff> {
-        match (side, &entry.change) {
-            (Side::Unstaged, Change::Untracked) => self.repo.diff_untracked(&entry.path),
-            (side, Change::Renamed { from }) => self.repo.diff_rename(from, &entry.path, side),
-            (side, _) => self.repo.diff(&entry.path, side),
-        }
+    /// The files under the directory at `dir`, collapsed ones too, in tree order.
+    fn files_under(&self, dir: &std::path::Path) -> Vec<&File> {
+        let files = &self.status.files;
+        View::Tree
+            .rows(files, &HashSet::new())
+            .into_iter()
+            .filter_map(|row| match row.node {
+                Node::File(index) => files.get(index),
+                Node::Dir { .. } => None,
+            })
+            .filter(|file| file.is_under(dir))
+            .collect()
     }
 }
 
@@ -740,22 +959,23 @@ mod tests {
     use super::*;
     use crate::{
         git::{diff::LineKind, log::PAGE},
-        test_support::TempRepo,
+        test_support::{TempDir, TempRepo},
+        trace::Trace,
     };
 
+    /// Presses `code`, then shows any diff it asked for, as the event loop does within a frame.
     fn press(app: &mut App, code: KeyCode) -> Flow {
-        app.handle(KeyEvent::from(code))
+        let flow = app.handle(KeyEvent::from(code));
+        app.settle_diff();
+        flow
     }
 
     fn selected_path(app: &App) -> Option<&Path> {
-        app.selected().map(|entry| entry.path.as_path())
+        app.selected().map(|file| file.path.as_path())
     }
 
     fn diff_lines(app: &App) -> Vec<(LineKind, String)> {
-        let Some(Ok(diff)) = &app.diff else {
-            panic!("no diff: {:?}", app.diff)
-        };
-        let lines = diff.hunks().iter().flat_map(|hunk| hunk.lines());
+        let lines = app.hunks().flat_map(|hunk| hunk.lines());
         lines
             .map(|line| {
                 (
@@ -767,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_unstaged_staged_log_terminal_and_backtab_reverses() {
+    fn tab_cycles_files_log_terminal_and_backtab_reverses() {
         let repo = TempRepo::new();
         repo.write("f.txt", "x\n");
         let mut app = repo.app();
@@ -776,26 +996,16 @@ mod tests {
             (app.pane, app.focus)
         };
 
-        let forward = [KeyCode::Tab; 4].map(&mut visit);
-        let back = [KeyCode::BackTab; 4].map(&mut visit);
+        let forward = [KeyCode::Tab; 3].map(&mut visit);
+        let back = [KeyCode::BackTab; 3].map(&mut visit);
 
-        use {Focus::*, Pane::*, Side::*};
-        let terminal = Terminal(Keys::Gzy);
+        let files = (Pane::Files, Focus::Files);
+        let log = (Pane::Files, Focus::Log);
         assert_eq!(
             (forward, back),
             (
-                [
-                    (Files, Status(Staged)),
-                    (Files, Log),
-                    (terminal, Log),
-                    (Files, Status(Unstaged))
-                ],
-                [
-                    (terminal, Status(Unstaged)),
-                    (Files, Log),
-                    (Files, Status(Staged)),
-                    (Files, Status(Unstaged))
-                ],
+                [log, (Pane::Terminal(Keys::Gzy), Focus::Log), files],
+                [(Pane::Terminal(Keys::Gzy), Focus::Files), log, files],
             )
         );
     }
@@ -930,9 +1140,69 @@ mod tests {
                 app.pane,
                 app.log.files.is_some(),
                 selected_subject(&app),
-                app.diff.is_none()
+                app.sections().is_empty()
             ),
             (Pane::Files, false, Some("second"), true)
+        );
+    }
+
+    #[test]
+    fn a_refresh_with_head_unmoved_does_not_read_the_log_again() {
+        let repo = TempRepo::new();
+        repo.empty_commits(2);
+        let mut app = repo.app();
+        let parent = String::from_utf8(repo.git(["rev-parse", "HEAD~1"])).unwrap();
+        let (dir, file) = parent.trim_end().split_at(2);
+        // Any `git log` from HEAD now fails on the missing parent, while HEAD itself still resolves.
+        std::fs::remove_file(repo.path().join(".git/objects").join(dir).join(file))
+            .expect("remove parent");
+
+        press(&mut app, KeyCode::Char('r'));
+
+        let commits = app
+            .log
+            .history
+            .as_ref()
+            .map(|history| history.commits().len());
+        assert_eq!(commits, Ok(2));
+    }
+
+    #[test]
+    fn r_saves_the_stat_data_status_refreshed_so_later_reads_skip_rehashing() {
+        let repo = TempRepo::new();
+        repo.write("f", "f\n");
+        repo.commit_all();
+        let mut app = repo.app();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("f"))
+            .and_then(|file| file.set_modified(hour_ago))
+            .expect("touch f");
+
+        press(&mut app, KeyCode::Char('r'));
+
+        // diff-files never refreshes the index, so it lists any file whose saved stat data is stale.
+        assert_eq!(repo.git(["diff-files", "--name-only"]), b"");
+    }
+
+    #[test]
+    fn a_refresh_keeps_an_open_commits_diff_position_when_the_status_selection_goes() {
+        let repo = TempRepo::new();
+        repo.write("f", (1..=40).map(|n| format!("{n}\n")).collect::<String>());
+        repo.commit_all();
+        repo.write("w.txt", "w\n");
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        press(&mut app, KeyCode::Enter);
+        (app.diff_scroll, app.hunk) = (3, 0);
+        std::fs::remove_file(repo.path().join("w.txt")).expect("remove w.txt");
+
+        press(&mut app, KeyCode::Char('r'));
+
+        assert_eq!(
+            (app.diff_scroll, commit_file_path(&app)),
+            (3, Some(PathBuf::from("f")))
         );
     }
 
@@ -963,7 +1233,7 @@ mod tests {
                 kept,
                 open_subject(&app),
                 selected_subject(&app),
-                app.diff.is_none()
+                app.sections().is_empty()
             ),
             (
                 (Some("b".to_owned()), Some(PathBuf::from("f"))),
@@ -1003,8 +1273,9 @@ mod tests {
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char(' '));
 
+        let staged = app.status.files.iter().filter(|file| file.staged.is_some());
         assert_eq!(
-            (selected_path(&app), app.entries(Side::Staged).len()),
+            (selected_path(&app), staged.count()),
             (Some(Path::new("a.txt")), 0)
         );
     }
@@ -1022,6 +1293,55 @@ mod tests {
     }
 
     const ESC: KeyEvent = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+    /// What `run` records in a trace, as the trace file's text.
+    fn traced(run: impl FnOnce()) -> String {
+        let dir = TempDir::new();
+        let (trace, layer) = Trace::create(dir.path()).unwrap();
+        tracing::subscriber::with_default(
+            tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer),
+            run,
+        );
+        std::fs::read_to_string(trace.finish()).unwrap()
+    }
+
+    #[test]
+    fn a_trace_records_gzy_keys_but_not_keys_typed_into_the_shell() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+
+        let written = traced(|| {
+            let start = type_in_terminal(&mut app);
+            app.handle_at(KeyEvent::from(KeyCode::Char('%')), start);
+        });
+
+        assert!(
+            written.contains(&format!(r#""key":"{}""#, KeyCode::Enter)),
+            "{written}"
+        );
+        assert!(!written.contains(r#""key":"%""#), "{written}");
+    }
+
+    #[test]
+    fn staging_a_file_reads_the_status_but_not_the_log() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "1\n");
+        repo.commit_all();
+        repo.write("f.txt", "2\n");
+        let mut app = repo.app();
+
+        let written = traced(|| {
+            press(&mut app, KeyCode::Char(' '));
+        });
+
+        assert!(written.contains(r#""subcommand":"add""#), "{written}");
+        assert!(written.contains(r#""subcommand":"status""#), "{written}");
+        assert!(!written.contains(r#""subcommand":"log""#), "{written}");
+        assert!(
+            !written.contains(r#""subcommand":"rev-parse""#),
+            "{written}"
+        );
+    }
 
     #[test]
     fn in_input_mode_gzy_keys_go_to_the_shell() {
@@ -1062,7 +1382,7 @@ mod tests {
         app.handle_at(ESC, start + Duration::from_millis(299));
 
         assert_eq!(
-            (app.pane, app.entries(Side::Unstaged).len()),
+            (app.pane, app.status.files.len()),
             (Pane::Terminal(Keys::Gzy), 1)
         );
         shell(&mut app).write(b"after").unwrap();
@@ -1198,27 +1518,70 @@ mod tests {
     }
 
     #[test]
-    fn each_pane_shows_the_diff_for_its_side() {
+    fn a_partly_staged_file_shows_its_unstaged_then_staged_diff() {
         let repo = TempRepo::new();
         repo.write("f.txt", "committed\n");
         repo.commit_all();
         repo.write("f.txt", "staged\n");
         repo.git(["add", "f.txt"]);
         repo.write("f.txt", "worktree\n");
-        let mut app = repo.app();
 
-        let unstaged = diff_lines(&app);
-        press(&mut app, KeyCode::Tab);
-        let staged = diff_lines(&app);
+        let app = repo.app();
 
-        let change = |old: &str, new: &str| {
+        assert_eq!(
+            diff_lines(&app),
             vec![
-                (LineKind::Removed, old.into()),
-                (LineKind::Added, new.into()),
+                (LineKind::Removed, "staged".into()),
+                (LineKind::Added, "worktree".into()),
+                (LineKind::Removed, "committed".into()),
+                (LineKind::Added, "staged".into()),
             ]
-        };
-        assert_eq!(unstaged, change("staged", "worktree"));
-        assert_eq!(staged, change("committed", "staged"));
+        );
+    }
+
+    #[test]
+    fn one_side_failing_leaves_the_other_shown() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "committed\n");
+        repo.commit_all();
+        repo.git(["rm", "-q", "--cached", "f.txt"]);
+        let unreadable = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+        std::fs::set_permissions(repo.path().join("f.txt"), unreadable).unwrap();
+
+        let app = repo.app();
+
+        let sections = app
+            .sections()
+            .iter()
+            .map(|section| (section.side, section.diff.is_ok()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            (sections, diff_lines(&app)),
+            (
+                vec![(Some(Side::Unstaged), false), (Some(Side::Staged), true)],
+                vec![(LineKind::Removed, "committed".into())]
+            )
+        );
+    }
+
+    #[test]
+    fn j_from_the_last_unstaged_hunk_selects_the_first_staged_hunk_and_scrolls_to_it() {
+        let repo = TempRepo::new();
+        let lines = (1..=20).map(|n| format!("{n}\n")).collect::<Vec<_>>();
+        repo.write("f.txt", lines.concat());
+        repo.commit_all();
+        let mut staged = lines;
+        staged[19] = "twenty\n".to_owned();
+        repo.write("f.txt", staged.concat());
+        repo.git(["add", "f.txt"]);
+        repo.write("f.txt", "new\n".to_owned() + &staged.concat());
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Char('j'));
+
+        // The unstaged header, its hunk's header, one added and three context lines, then the staged header.
+        assert_eq!((app.hunk, app.diff_scroll), (1, 7));
     }
 
     #[test]
@@ -1235,17 +1598,79 @@ mod tests {
     }
 
     #[test]
-    fn starts_on_the_staged_list_when_nothing_is_unstaged() {
+    fn j_returns_before_the_next_files_diff_is_read_which_shows_once_loaded() {
         let repo = TempRepo::new();
-        repo.write("f.txt", "a\n");
-        repo.git(["add", "f.txt"]);
+        repo.write("a.txt", "a\n");
+        repo.write("b.txt", "b\n");
+        let mut app = repo.app();
 
-        let app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+        let shown = diff_lines(&app);
+        app.settle_diff();
 
         assert_eq!(
-            (app.focus, selected_path(&app)),
-            (Focus::Status(Side::Staged), Some(Path::new("f.txt")))
+            (shown, diff_lines(&app)),
+            (
+                vec![(LineKind::Added, "a".into())],
+                vec![(LineKind::Added, "b".into())]
+            )
         );
+    }
+
+    #[test]
+    fn enter_straight_after_j_selects_the_next_files_hunks() {
+        let repo = TempRepo::new();
+        repo.write("a", b"\0bin\n");
+        repo.write("b", "b\n");
+        let mut app = repo.app();
+
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+        app.handle(KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(app.pane, Pane::Diff);
+    }
+
+    #[test]
+    fn a_diff_superseded_before_it_loads_is_never_shown() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "a\n");
+        repo.write("b.txt", "b\n");
+        let mut app = repo.app();
+
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+        app.handle(KeyEvent::from(KeyCode::Char('k')));
+        app.settle_diff();
+
+        assert_eq!(diff_lines(&app), vec![(LineKind::Added, "a".into())]);
+    }
+
+    /// The `tid` of each event in a trace whose line contains `needle`.
+    fn threads_of(written: &str, needle: &str) -> HashSet<String> {
+        written
+            .lines()
+            .filter(|line| line.contains(needle))
+            .filter_map(|line| line.split(r#""tid":"#).nth(1))
+            .filter_map(|rest| rest.split([',', '}']).next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_traced_diff_read_is_recorded_off_the_thread_handling_keys() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "a\n");
+        repo.write("b.txt", "b\n");
+        let mut app = repo.app();
+
+        let written = traced(|| {
+            app.handle(KeyEvent::from(KeyCode::Char('j')));
+            app.settle_diff();
+        });
+
+        let keys = threads_of(&written, r#""name":"handle_at""#);
+        let diffs = threads_of(&written, r#""subcommand":"diff""#);
+        assert!(!keys.is_empty() && !diffs.is_empty(), "{written}");
+        assert!(keys.is_disjoint(&diffs), "{written}");
     }
 
     #[test]
@@ -1285,7 +1710,7 @@ mod tests {
         press(&mut app, KeyCode::Char('r'));
 
         assert_eq!(selected_path(&app), Some(Path::new("c")));
-        assert_eq!(app.unstaged.selected(), Some(1));
+        assert_eq!(app.files.state.selected(), Some(1));
     }
 
     #[test]
@@ -1323,7 +1748,10 @@ mod tests {
 
         press(&mut app, KeyCode::Char('r'));
 
-        assert_eq!((selected_path(&app), app.diff.is_none()), (None, true));
+        assert_eq!(
+            (selected_path(&app), app.sections().is_empty()),
+            (None, true)
+        );
     }
 
     #[test]
@@ -1334,7 +1762,7 @@ mod tests {
         let app = repo.app();
 
         assert!(
-            matches!(&app.diff, Some(Err(message)) if !message.is_empty()),
+            matches!(app.sections(), [Section { diff: Err(message), .. }] if !message.is_empty()),
             "{:?}",
             app.diff
         );
@@ -1516,36 +1944,50 @@ mod tests {
     }
 
     #[test]
-    fn space_stages_then_unstages_the_selected_file() {
+    fn space_stages_a_partly_staged_file_in_full_then_unstages_it() {
         let repo = TempRepo::new();
         repo.write("f.txt", "one\n");
         repo.commit_all();
         repo.write("f.txt", "two\n");
+        repo.git(["add", "f.txt"]);
+        repo.write("f.txt", "three\n");
         repo.write("n.txt", "new\n");
         let mut app = repo.app();
-        let listed = |app: &App| {
-            [Side::Unstaged, Side::Staged].map(|side| {
-                app.entries(side)
-                    .iter()
-                    .map(|entry| entry.path.to_str().unwrap().to_owned())
-                    .collect::<Vec<_>>()
-            })
+        let codes = |app: &App| {
+            let code =
+                |entry: &Option<Entry>| entry.as_ref().map_or(".", |entry| entry.change.code());
+            app.status
+                .files
+                .iter()
+                .map(|file| {
+                    let path = file.path.to_string_lossy().into_owned();
+                    (path, code(&file.staged), code(&file.unstaged))
+                })
+                .collect::<Vec<_>>()
         };
 
         press(&mut app, KeyCode::Char(' '));
-        let staged = (listed(&app), selected_path(&app).map(Path::to_owned));
-        press(&mut app, KeyCode::Tab);
+        let staged = (codes(&app), selected_path(&app).map(Path::to_owned));
         press(&mut app, KeyCode::Char(' '));
 
         assert_eq!(
             staged,
             (
-                [vec!["n.txt".to_owned()], vec!["f.txt".to_owned()]],
-                Some("n.txt".into())
+                vec![("f.txt".into(), "M", "."), ("n.txt".into(), ".", "?")],
+                Some("f.txt".into())
             )
         );
-        assert_eq!(listed(&app), [vec!["f.txt", "n.txt"], vec![]]);
-        assert_eq!(app.diff, None);
+        assert_eq!(
+            codes(&app),
+            [("f.txt".into(), ".", "M"), ("n.txt".into(), ".", "?")]
+        );
+        assert_eq!(
+            diff_lines(&app),
+            vec![
+                (LineKind::Removed, "one".into()),
+                (LineKind::Added, "three".into()),
+            ]
+        );
     }
 
     #[test]
@@ -1612,5 +2054,196 @@ mod tests {
         }
 
         assert!(!app.server.wants_warming());
+    }
+
+    /// The Files list's rows, each its depth and name.
+    fn outline(app: &App) -> Vec<(usize, String)> {
+        app.rows()
+            .iter()
+            .map(|row| (row.depth, row.name.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    fn selected_key(app: &App) -> Option<Key> {
+        app.selected_key()
+    }
+
+    #[test]
+    fn enter_on_a_directory_collapses_and_expands_it_and_r_keeps_both() {
+        let repo = TempRepo::new();
+        repo.write("d/a.txt", "a\n");
+        repo.write("d/b.txt", "b\n");
+        repo.write("z.txt", "z\n");
+        let mut app = repo.app();
+
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('r'));
+        let collapsed = (outline(&app), selected_key(&app), app.pane);
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(
+            collapsed,
+            (
+                vec![(0, "d".to_owned()), (0, "z.txt".to_owned())],
+                Some(Key::Dir("d".into())),
+                Pane::Files
+            )
+        );
+        assert_eq!(outline(&app).len(), 4);
+    }
+
+    #[test]
+    fn a_directory_shows_each_file_under_it_as_selecting_that_file_does() {
+        let repo = TempRepo::new();
+        ["d/m", "d/del", "d/ps", "d/nl", "d/p", "x/r", "dx/f"]
+            .iter()
+            .for_each(|path| repo.write(path, "1\n2\n"));
+        repo.write("d/b", b"\0bin\n");
+        repo.commit_all();
+        repo.write("d/m", "1\nM\n");
+        std::fs::remove_file(repo.path().join("d/del")).unwrap();
+        repo.write("d/u", "u\n");
+        repo.write("d/sub/s", "s\n");
+        repo.git(["mv", "x/r", "d/r"]);
+        repo.write("d/ps", "1\nS\n");
+        repo.git(["add", "d/ps"]);
+        repo.write("d/ps", "U\nS\n");
+        repo.write("d/nl", "1\n2");
+        repo.write("d/b", b"\0bin2\n");
+        repo.git(["rm", "-q", "d/p"]);
+        repo.write("d/p/q", "q\n");
+        repo.git(["add", "d/p/q"]);
+        repo.write("dx/f", "1\nX\n");
+        let mut app = repo.app();
+        app.files.collapsed.insert("d/sub".into());
+        let dir = app
+            .rows()
+            .iter()
+            .position(|row| row.key(&app.status.files) == Some(Key::Dir("d".into())));
+        app.files.state.select(dir);
+        app.reload_diff();
+        app.settle_diff();
+
+        let Diff::Dir { files, .. } = &app.diff else {
+            panic!("not a directory diff");
+        };
+        let shown = files
+            .iter()
+            .map(|(file, sections)| (file.path.clone(), format!("{sections:?}")))
+            .collect::<Vec<_>>();
+        let alone = shown
+            .iter()
+            .map(|(path, _)| {
+                let row = app.reveal(path);
+                app.files.state.select(row);
+                app.reload_diff();
+                app.settle_diff();
+                (path.clone(), format!("{:?}", app.sections()))
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            shown
+                .iter()
+                .map(|(path, _)| path.to_str())
+                .collect::<Vec<_>>(),
+            [
+                "d/p/q", "d/sub/s", "d/b", "d/del", "d/m", "d/nl", "d/p", "d/ps", "d/r", "d/u"
+            ]
+            .map(Some)
+        );
+        assert!(
+            shown.iter().all(|(_, sections)| !sections.contains("Err(")),
+            "{shown:#?}"
+        );
+        assert_eq!(shown, alone);
+    }
+
+    #[test]
+    fn the_selected_row_survives_a_refresh_that_adds_a_row_above_it() {
+        let repo = TempRepo::new();
+        repo.write("m/x.txt", "x\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Char('j'));
+        repo.write("b/y.txt", "y\n");
+
+        press(&mut app, KeyCode::Char('r'));
+
+        assert_eq!(
+            (app.files.state.selected(), selected_path(&app)),
+            (Some(3), Some(Path::new("m/x.txt")))
+        );
+    }
+
+    #[test]
+    fn backtick_switches_to_flat_and_back_keeping_the_selected_file() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "a\n");
+        repo.write("d/f.txt", "f\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+
+        press(&mut app, KeyCode::Char('`'));
+        let flat = (
+            app.view,
+            app.files.state.selected(),
+            selected_path(&app).map(Path::to_owned),
+        );
+        press(&mut app, KeyCode::Char('`'));
+
+        assert_eq!(flat, (View::Flat, Some(0), Some("a.txt".into())));
+        assert_eq!(
+            (app.view, app.files.state.selected(), selected_path(&app)),
+            (View::Tree, Some(2), Some(Path::new("a.txt")))
+        );
+    }
+
+    #[test]
+    fn backtick_on_a_collapsed_directory_selects_its_first_file_in_tree_order() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "a\n");
+        repo.write("d/b.txt", "b\n");
+        repo.write("d/e/c.txt", "c\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Char('`'));
+
+        assert_eq!(selected_path(&app), Some(Path::new("d/e/c.txt")));
+    }
+
+    #[test]
+    fn backtick_back_to_the_tree_expands_the_selected_files_collapsed_directory() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "a\n");
+        repo.write("d/f.txt", "f\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('`'));
+        press(&mut app, KeyCode::Char('j'));
+
+        press(&mut app, KeyCode::Char('`'));
+
+        assert_eq!(
+            (outline(&app).len(), selected_path(&app)),
+            (3, Some(Path::new("d/f.txt")))
+        );
+    }
+
+    #[test]
+    fn a_collapsed_directory_that_stops_being_a_row_is_forgotten() {
+        let repo = TempRepo::new();
+        repo.write("d/a.txt", "a\n");
+        repo.write("d/e/f.txt", "f\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+        std::fs::remove_file(repo.path().join("d/a.txt")).unwrap();
+        press(&mut app, KeyCode::Char('r'));
+        repo.write("d/a.txt", "a\n");
+
+        press(&mut app, KeyCode::Char('r'));
+
+        assert_eq!(outline(&app).len(), 4);
     }
 }

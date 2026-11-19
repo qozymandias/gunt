@@ -62,11 +62,16 @@ impl TempRepo {
             dir: TempDir::new(),
         };
         repo.git(["init", "-q"]);
-        repo.git(["config", "user.name", "gzy test"]);
-        repo.git(["config", "user.email", "test@gzy.invalid"]);
-        repo.git(["config", "commit.gpgsign", "false"]);
-        // A global core.fsmonitor would otherwise start a daemon for every scratch repo.
-        repo.git(["config", "core.fsmonitor", "false"]);
+        // Written directly rather than with one `git config` each, which many tests' setup spent most time on.
+        // A global core.fsmonitor would otherwise start a daemon for every scratch repo, and maintenance would
+        // run after every commit.
+        let config = "[user]\n\tname = gzy test\n\temail = test@gzy.invalid\n[commit]\n\tgpgsign = false\n\
+                      [core]\n\tfsmonitor = false\n[maintenance]\n\tauto = false\n";
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.path().join(".git/config"))
+            .and_then(|mut file| file.write_all(config.as_bytes()))
+            .unwrap();
         repo
     }
 
@@ -75,14 +80,18 @@ impl TempRepo {
     }
 
     pub fn repo(&self) -> Repo {
-        Repo::discover(self.path()).unwrap()
+        Repo::discover(self.path())
+            .unwrap()
+            .with_optional_locks(None)
     }
 
-    /// An app on this repository, with an nvim server that loads no config.
+    /// An app on this repository, with an nvim server that loads no config, its first diff read.
     pub fn app(&self) -> App {
         let server = Server::start(self.path(), Config::Clean).unwrap();
         // `cat` rather than a shell: no prompt or rc files, so screens are the same everywhere.
-        App::new(self.repo(), server, CommandBuilder::new("cat")).unwrap()
+        let mut app = App::new(self.repo(), server, CommandBuilder::new("cat")).unwrap();
+        app.settle_diff();
+        app
     }
 
     pub fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {

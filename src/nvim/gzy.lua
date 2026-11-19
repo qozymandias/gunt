@@ -141,6 +141,64 @@ function M.watch_lsp(chan)
   notify()
 end
 
+-- The autocmd events a stall lists, to show what nvim was doing meanwhile.
+local stall_events = {
+  'BufReadPre',
+  'BufReadPost',
+  'BufWritePre',
+  'BufWritePost',
+  'BufEnter',
+  'BufLeave',
+  'BufWinEnter',
+  'FileType',
+  'LspAttach',
+  'LspDetach',
+  'UIEnter',
+  'UILeave',
+  'FocusGained',
+  'FocusLost',
+  'SourcePost',
+  'User',
+}
+-- How often the main loop is checked, and how late a check must run to count as a stall, in ms.
+local stall_interval, stall_threshold = 100, 200
+-- The most events one stall lists, keeping the latest.
+local stall_events_kept = 50
+-- Held so the timer is never collected.
+local stall_timer
+
+-- Sends `gzy_stall` on channel `chan`, with the delay in ms and the autocmd events since the last check (event,
+-- match, ms after that check), whenever a check scheduled every 100ms runs 200ms or more late. The uv timer stops
+-- along with the main loop it runs on, so the delay is the gap between checks less the interval.
+function M.watch_stalls(chan)
+  local events = {}
+  local last = vim.uv.hrtime()
+  local function since_last(now)
+    return math.floor((now - last) / 1e6)
+  end
+  vim.api.nvim_create_autocmd(stall_events, {
+    group = vim.api.nvim_create_augroup('gzy_stall', {}),
+    callback = function(args)
+      table.insert(events, string.format('%s %s +%dms', args.event, args.match, since_last(vim.uv.hrtime())))
+      if #events > stall_events_kept then
+        table.remove(events, 1)
+      end
+    end,
+  })
+  stall_timer = vim.uv.new_timer()
+  stall_timer:start(stall_interval, stall_interval, function()
+    vim.schedule(function()
+      local now = vim.uv.hrtime()
+      local late = since_last(now) - stall_interval
+      if late >= stall_threshold then
+        vim.rpcnotify(chan, 'gzy_stall', late, events)
+      end
+      events = {}
+      last = now
+    end)
+  end)
+end
+
 -- Loads the first readable file of each filetype among `paths` into a hidden, unlisted buffer, so the user's
 -- FileType autocmds start its LSP before any `e`. Returns at once; each file loads in its own scheduled step, so
 -- gzy's requests run in between. A file with an existing swap file is unloaded again for `e` to show the swap
@@ -264,8 +322,11 @@ end
 
 -- Maps <leader>gg back to gzy and runs the quit override. Returns whether <leader>gg was already mapped.
 function M.set_up(quit_override)
-  local replaced = next(vim.fn.maparg('<leader>gg', 'n', false, true)) ~= nil
-  vim.keymap.set('n', '<leader>gg', '<Cmd>detach<CR>', { desc = 'gzy: back to gzy' })
+  local desc = 'gzy: back to gzy'
+  local existing = vim.fn.maparg('<leader>gg', 'n', false, true)
+  -- gzy's own from an earlier set-up gzy never heard back from, when a cancelled switch left it to run late.
+  local replaced = next(existing) ~= nil and existing.desc ~= desc
+  vim.keymap.set('n', '<leader>gg', '<Cmd>detach<CR>', { desc = desc })
   assert(loadstring(quit_override, '=quit.lua'))()
   return replaced
 end

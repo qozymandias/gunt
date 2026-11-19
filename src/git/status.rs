@@ -1,18 +1,30 @@
 //! `git status --porcelain=v2 -z` parsing.
 
-use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
 use rootcause::prelude::*;
 
-use super::{CommandExt, Repo};
+use super::{CommandExt, IndexWrite, Repo, diff::Side};
 
-/// The work tree's changes, split into the two lists gzy shows.
+/// The work tree's changes.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Status {
-    /// Changes in the index relative to HEAD.
-    pub staged: Vec<Entry>,
-    /// Changes in the work tree relative to the index, plus untracked and unmerged paths.
-    pub unstaged: Vec<Entry>,
+    /// One per path, in git's order.
+    pub files: Vec<File>,
+}
+
+/// A path's changes on each side: at least one of the two is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct File {
+    pub path: PathBuf,
+    pub staged: Option<Entry>,
+    /// Untracked and unmerged paths are here only.
+    pub unstaged: Option<Entry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,95 +71,238 @@ pub enum Object {
 
 impl Repo {
     pub fn status(&self) -> rootcause::Result<Status> {
-        let mut command = self.git();
-        command.args(["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
-        Status::parse(&command.run(&[0])?)
+        self.status_with(IndexWrite::Skip)
+    }
+
+    #[tracing::instrument(name = "status", skip_all)]
+    pub fn status_with(&self, index: IndexWrite) -> rootcause::Result<Status> {
+        let mut command = self.git_writing(index);
+        // Normal mode, with untracked directories listed file by file below, rather than --untracked-files=all:
+        // git keeps one untracked cache, in the mode status.showUntrackedFiles names (normal by default), and
+        // bypasses it in any other mode. Only under IndexWrite::Save can gzy rewrite it either, so -uall would walk
+        // every directory on every refresh.
+        command.args(["status", "--porcelain=v2", "-z", "--untracked-files=normal"]);
+        let records = Status::records(&command.run(&[0])?)?;
+        let directories = records
+            .iter()
+            .filter_map(|(_, unstaged)| unstaged.as_ref())
+            .filter(|entry| entry.is_untracked_directory())
+            .map(|entry| entry.path.as_path())
+            .collect::<HashSet<_>>();
+        let mut below = self.untracked_below(&directories)?;
+        let records = records
+            .into_iter()
+            .flat_map(|record| Status::expand(record, &mut below));
+        Ok(Status::from_records(records))
+    }
+
+    /// Every untracked, unignored path below each of `directories`, by directory, as --untracked-files=all
+    /// lists them: files, and a nested repository as its directory.
+    fn untracked_below(
+        &self,
+        directories: &HashSet<&Path>,
+    ) -> rootcause::Result<HashMap<PathBuf, Vec<PathBuf>>> {
+        // Without its trailing slash a directory is met by the walk from its parent, where a nested repository
+        // is recognised as one rather than walked into.
+        let pathspecs = directories.iter().map(|directory| {
+            let bytes = directory.as_os_str().as_bytes();
+            OsStr::from_bytes(bytes.strip_suffix(b"/").unwrap_or(bytes))
+        });
+        let batches = pathspecs.fold(
+            Vec::<(usize, Vec<&OsStr>)>::new(),
+            |mut batches, pathspec| {
+                match batches.last_mut() {
+                    Some((bytes, batch)) if *bytes + pathspec.len() < PATHSPEC_BYTES => {
+                        *bytes += pathspec.len() + 1;
+                        batch.push(pathspec);
+                    }
+                    _ => batches.push((pathspec.len() + 1, vec![pathspec])),
+                }
+                batches
+            },
+        );
+        let outputs = batches
+            .into_iter()
+            .map(|(_, batch)| {
+                let mut command = self.git();
+                command
+                    .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
+                    .args(batch);
+                command.run(&[0])
+            })
+            .collect::<rootcause::Result<Vec<_>>>()?;
+        let mut below = HashMap::<PathBuf, Vec<PathBuf>>::new();
+        outputs
+            .iter()
+            .flat_map(|output| output.split(|byte| *byte == 0))
+            .filter(|path| !path.is_empty())
+            .map(Status::path)
+            .try_for_each(|path| {
+                let directory = path
+                    .ancestors()
+                    .find(|ancestor| directories.contains(ancestor))
+                    .ok_or_else(|| {
+                        report!("ls-files listed {path:?}, outside the directories asked for")
+                    })?
+                    .to_path_buf();
+                below.entry(directory).or_default().push(path);
+                Ok::<_, Report>(())
+            })?;
+        Ok(below)
     }
 }
+
+/// Bytes of pathspecs given to one `ls-files`: well under macOS's 1 MiB ARG_MAX, which the environment shares.
+const PATHSPEC_BYTES: usize = 256 * 1024;
+
+/// A status record's staged and unstaged entries.
+type Record = (Option<Entry>, Option<Entry>);
 
 impl Status {
     /// Parses `git status --porcelain=v2 -z` output, keeping git's order.
     pub fn parse(output: &[u8]) -> rootcause::Result<Self> {
-        let mut status = Self::default();
+        Ok(Self::from_records(Self::records(output)?))
+    }
+
+    fn records(output: &[u8]) -> rootcause::Result<Vec<Record>> {
+        let mut records = Vec::new();
         let mut fields = output
             .split(|byte| *byte == 0)
             .filter(|field| !field.is_empty());
         // A rename or copy record is followed by a second NUL-terminated field, so records are not one per item.
         while let Some(record) = fields.next() {
-            status
-                .push(record, &mut fields)
-                .attach_with(|| format!("status record: {:?}", String::from_utf8_lossy(record)))?;
+            records.push(
+                Self::sides(record, &mut fields).attach_with(|| {
+                    format!("status record: {:?}", String::from_utf8_lossy(record))
+                })?,
+            );
         }
-        Ok(status)
+        Ok(records)
     }
 
-    fn push<'a>(
+    /// `record`, or for an untracked directory, a record for each of its paths in `below`.
+    fn expand(record: Record, below: &mut HashMap<PathBuf, Vec<PathBuf>>) -> Vec<Record> {
+        match &record.1 {
+            Some(directory) if directory.is_untracked_directory() => below
+                .remove(&directory.path)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|path| {
+                    let entry = Entry {
+                        path,
+                        change: Change::Untracked,
+                        object: Object::File,
+                    };
+                    (None, Some(entry))
+                })
+                .collect(),
+            _ => vec![record],
+        }
+    }
+
+    fn from_records(records: impl IntoIterator<Item = Record>) -> Self {
+        let mut status = Self::default();
+        let mut positions = HashMap::<PathBuf, usize>::new();
+        records
+            .into_iter()
+            .for_each(|(staged, unstaged)| status.add(staged, unstaged, &mut positions));
+        status
+    }
+
+    /// Adds a record's sides to its path's file, which `positions` finds by path: a staged deletion and an
+    /// untracked record can share one.
+    fn add(
         &mut self,
+        staged: Option<Entry>,
+        unstaged: Option<Entry>,
+        positions: &mut HashMap<PathBuf, usize>,
+    ) {
+        let Some(path) = staged
+            .as_ref()
+            .or(unstaged.as_ref())
+            .map(|entry| entry.path.clone())
+        else {
+            return;
+        };
+        let at = *positions.entry(path.clone()).or_insert(self.files.len());
+        if at == self.files.len() {
+            self.files.push(File {
+                path,
+                staged: None,
+                unstaged: None,
+            });
+        }
+        let file = &mut self.files[at];
+        if let Some(entry) = staged {
+            file.staged = Some(entry);
+        }
+        if let Some(entry) = unstaged {
+            file.unstaged = Some(entry);
+        }
+    }
+
+    /// A record's staged and unstaged entries; neither for a record gzy does not show.
+    fn sides<'a>(
         record: &'a [u8],
         fields: &mut impl Iterator<Item = &'a [u8]>,
-    ) -> rootcause::Result<()> {
+    ) -> rootcause::Result<(Option<Entry>, Option<Entry>)> {
         match record.first() {
             Some(b'1') => {
                 let [_, xy, sub, _, _, _, _, _, path] = Self::split::<9>(record)?;
-                self.push_sides(xy, sub, path, None)
+                Self::both_sides(xy, sub, path, None)
             }
             Some(b'2') => {
                 let [_, xy, sub, _, _, _, _, _, _, path] = Self::split::<10>(record)?;
                 let from = fields
                     .next()
                     .ok_or_else(|| report!("rename record without its original path"))?;
-                self.push_sides(xy, sub, path, Some(from))
+                Self::both_sides(xy, sub, path, Some(from))
             }
             Some(b'u') => {
                 let [_, xy, sub, _, _, _, _, _, _, _, path] = Self::split::<11>(record)?;
                 let change = Change::Unmerged(Conflict::from_xy(xy)?);
-                self.unstaged.push(Entry {
+                let entry = Entry {
                     path: Self::path(path),
                     change,
                     object: Object::from_sub(sub)?,
-                });
-                Ok(())
+                };
+                Ok((None, Some(entry)))
             }
             Some(b'?') => {
                 let path = record
                     .strip_prefix(b"? ")
                     .ok_or_else(|| report!("malformed untracked record"))?;
-                self.unstaged.push(Entry {
+                let entry = Entry {
                     path: Self::path(path),
                     change: Change::Untracked,
                     object: Object::File,
-                });
-                Ok(())
+                };
+                Ok((None, Some(entry)))
             }
-            Some(b'!' | b'#') => Ok(()),
+            Some(b'!' | b'#') => Ok((None, None)),
             _ => bail!("unrecognised status record"),
         }
     }
 
-    fn push_sides(
-        &mut self,
+    fn both_sides(
         xy: &[u8],
         sub: &[u8],
         path: &[u8],
         from: Option<&[u8]>,
-    ) -> rootcause::Result<()> {
+    ) -> rootcause::Result<(Option<Entry>, Option<Entry>)> {
         let &[x, y] = xy else {
             bail!("malformed XY field")
         };
         let object = Object::from_sub(sub)?;
-        let staged = Change::from_code(x, from)?.map(|change| Entry {
+        let entry = |change| Entry {
             path: Self::path(path),
             change,
             object,
-        });
-        let unstaged = Change::from_code(y, from)?.map(|change| Entry {
-            path: Self::path(path),
-            change,
-            object,
-        });
-        self.staged.extend(staged);
-        self.unstaged.extend(unstaged);
-        Ok(())
+        };
+        Ok((
+            Change::from_code(x, from)?.map(entry),
+            Change::from_code(y, from)?.map(entry),
+        ))
     }
 
     /// The record's first `N` space-separated fields; the last one is the path, which may itself hold spaces.
@@ -161,6 +316,31 @@ impl Status {
 
     pub(super) fn path(bytes: &[u8]) -> PathBuf {
         PathBuf::from(OsStr::from_bytes(bytes))
+    }
+}
+
+impl Entry {
+    /// Whether git listed it as an untracked directory, as it does in normal mode for a directory of untracked
+    /// files and in any mode for a nested repository.
+    fn is_untracked_directory(&self) -> bool {
+        self.change == Change::Untracked && self.path.as_os_str().as_bytes().ends_with(b"/")
+    }
+}
+
+impl File {
+    /// Its change on `side`.
+    pub fn side(&self, side: Side) -> Option<&Entry> {
+        match side {
+            Side::Unstaged => self.unstaged.as_ref(),
+            Side::Staged => self.staged.as_ref(),
+        }
+    }
+
+    /// Its changes, unstaged first.
+    pub fn sides(&self) -> impl Iterator<Item = (Side, &Entry)> {
+        [Side::Unstaged, Side::Staged]
+            .into_iter()
+            .filter_map(|side| Some((side, self.side(side)?)))
     }
 }
 
@@ -250,11 +430,41 @@ mod tests {
     use super::*;
     use crate::test_support::TempRepo;
 
+    #[test]
+    fn a_saving_status_honours_the_users_own_git_optional_locks() {
+        let repo = TempRepo::new();
+        repo.write("f", "f\n");
+        repo.commit_all();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("f"))
+            .and_then(|file| file.set_modified(hour_ago))
+            .expect("touch f");
+
+        let git = repo.repo().with_optional_locks(Some("0"));
+        git.status_with(IndexWrite::Save).unwrap();
+
+        // diff-files never refreshes the index, so `f` stays listed while its saved stat data is stale.
+        assert_eq!(repo.git(["diff-files", "--name-only"]), b"f\n");
+    }
+
     fn entry(path: &str, change: Change) -> Entry {
         Entry {
             path: PathBuf::from(path),
             change,
             object: Object::File,
+        }
+    }
+
+    impl Status {
+        /// Its entries on `side`, in git's order.
+        fn entries(&self, side: Side) -> Vec<Entry> {
+            self.files
+                .iter()
+                .filter_map(|file| file.side(side))
+                .cloned()
+                .collect()
         }
     }
 
@@ -269,8 +479,54 @@ mod tests {
 
         let status = repo.repo().status().unwrap();
 
-        assert_eq!(status.staged, vec![entry("f.txt", Change::Modified)]);
-        assert_eq!(status.unstaged, vec![entry("f.txt", Change::Modified)]);
+        assert_eq!(
+            status.entries(Side::Staged),
+            vec![entry("f.txt", Change::Modified)]
+        );
+        assert_eq!(
+            status.entries(Side::Unstaged),
+            vec![entry("f.txt", Change::Modified)]
+        );
+    }
+
+    #[test]
+    fn untracked_files_are_listed_one_by_one_as_untracked_files_all_lists_them() {
+        let repo = TempRepo::new();
+        repo.write(".gitignore", "*.log\n");
+        repo.write("tracked/kept.txt", "1\n");
+        repo.write("gone.txt", "1\n");
+        repo.commit_all();
+        repo.git(["rm", "-q", "gone.txt"]);
+        repo.write("gone.txt/inside", "x\n");
+        repo.write("root.txt", "x\n");
+        repo.write("tracked/new.txt", "x\n");
+        repo.write("u/a.txt", "x\n");
+        repo.write("u/v/w/b.txt", "x\n");
+        repo.write("u/v/skip.log", "x\n");
+        repo.write("only-ignored/x.log", "x\n");
+        std::fs::create_dir_all(repo.path().join("empty/inner")).unwrap();
+        repo.write("odd */we ird\nname", "x\n");
+        repo.write("*/literal", "x\n");
+        repo.git(["init", "-q", "sub"]);
+        repo.git(["init", "-q", "holder/nested"]);
+
+        let all = repo.git(["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+
+        assert_eq!(repo.repo().status().unwrap(), Status::parse(&all).unwrap());
+    }
+
+    #[test]
+    fn more_untracked_directories_than_one_command_line_holds_are_all_listed() {
+        let repo = TempRepo::new();
+        repo.write("kept.txt", "1\n");
+        repo.commit_all();
+        // About 1.3 MB of directory names, above macOS's 1 MB ARG_MAX.
+        let long = "x".repeat(250);
+        (0..5_000).for_each(|n| repo.write(format!("{n:04}{long}/f"), ""));
+
+        let all = repo.git(["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+
+        assert_eq!(repo.repo().status().unwrap(), Status::parse(&all).unwrap());
     }
 
     #[test]
@@ -288,17 +544,55 @@ mod tests {
         let status = repo.repo().status().unwrap();
 
         assert_eq!(
-            status.staged,
+            status.entries(Side::Staged),
             vec![
                 entry("gone-staged.txt", Change::Deleted),
                 entry("new.txt", Change::Added)
             ]
         );
         assert_eq!(
-            status.unstaged,
+            status.entries(Side::Unstaged),
             vec![
                 entry("gone-unstaged.txt", Change::Deleted),
                 entry("dir/untracked.txt", Change::Untracked)
+            ]
+        );
+    }
+
+    #[test]
+    fn each_path_is_one_file_in_git_order() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "1\n");
+        repo.write("old.txt", "renamed\n");
+        repo.write("gone.txt", "untracked again\n");
+        repo.commit_all();
+        repo.write("a.txt", "2\n");
+        repo.git(["add", "a.txt"]);
+        repo.write("a.txt", "3\n");
+        repo.git(["mv", "old.txt", "new.txt"]);
+        repo.write("new.txt", "renamed\nedited\n");
+        repo.git(["rm", "-q", "--cached", "gone.txt"]);
+        repo.write("u.txt", "x\n");
+
+        let status = repo.repo().status().unwrap();
+
+        let file = |path: &str, staged: Option<Change>, unstaged: Option<Change>| File {
+            path: PathBuf::from(path),
+            staged: staged.map(|change| entry(path, change)),
+            unstaged: unstaged.map(|change| entry(path, change)),
+        };
+        let from = PathBuf::from("old.txt");
+        assert_eq!(
+            status.files,
+            vec![
+                file("a.txt", Some(Change::Modified), Some(Change::Modified)),
+                file("gone.txt", Some(Change::Deleted), Some(Change::Untracked)),
+                file(
+                    "new.txt",
+                    Some(Change::Renamed { from }),
+                    Some(Change::Modified)
+                ),
+                file("u.txt", None, Some(Change::Untracked)),
             ]
         );
     }
@@ -312,8 +606,11 @@ mod tests {
 
         let status = repo.repo().status().unwrap();
 
-        assert_eq!(status.staged, vec![]);
-        assert_eq!(status.unstaged, vec![entry("f.txt", Change::Added)]);
+        assert_eq!(status.entries(Side::Staged), vec![]);
+        assert_eq!(
+            status.entries(Side::Unstaged),
+            vec![entry("f.txt", Change::Added)]
+        );
     }
 
     #[test]
@@ -327,10 +624,10 @@ mod tests {
 
         let from = PathBuf::from("old name.txt");
         assert_eq!(
-            status.staged,
+            status.entries(Side::Staged),
             vec![entry("new name.txt", Change::Renamed { from })]
         );
-        assert_eq!(status.unstaged, vec![]);
+        assert_eq!(status.entries(Side::Unstaged), vec![]);
     }
 
     #[test]
@@ -347,7 +644,7 @@ mod tests {
 
         let from = PathBuf::from("a.txt");
         assert_eq!(
-            status.staged,
+            status.entries(Side::Staged),
             vec![
                 entry("a.txt", Change::Modified),
                 entry("b.txt", Change::Copied { from })
@@ -365,7 +662,10 @@ mod tests {
 
         let status = repo.repo().status().unwrap();
 
-        assert_eq!(status.unstaged, vec![entry("link", Change::TypeChanged)]);
+        assert_eq!(
+            status.entries(Side::Unstaged),
+            vec![entry("link", Change::TypeChanged)]
+        );
     }
 
     #[test]
@@ -375,10 +675,13 @@ mod tests {
 
         let status = repo.repo().status().unwrap();
 
-        assert_eq!(status.staged, vec![]);
         assert_eq!(
-            status.unstaged,
-            vec![entry("f.txt", Change::Unmerged(Conflict::BothModified))]
+            status.files,
+            vec![File {
+                path: PathBuf::from("f.txt"),
+                staged: None,
+                unstaged: Some(entry("f.txt", Change::Unmerged(Conflict::BothModified))),
+            }]
         );
     }
 
@@ -416,7 +719,7 @@ mod tests {
             change: Change::Added,
             object: Object::Submodule,
         };
-        assert_eq!(status.staged, vec![added]);
+        assert_eq!(status.entries(Side::Staged), vec![added]);
     }
 
     #[test]
@@ -452,9 +755,9 @@ mod tests {
             change: Change::Deleted,
             object: Object::File,
         };
-        assert_eq!(status.staged, vec![added]);
+        assert_eq!(status.entries(Side::Staged), vec![added]);
         assert_eq!(
-            status.unstaged,
+            status.entries(Side::Unstaged),
             vec![deleted, entry("a b\nc.txt", Change::Untracked)]
         );
     }

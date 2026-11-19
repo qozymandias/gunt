@@ -279,13 +279,16 @@ vim.api.nvim_create_autocmd('CmdlineLeave', {
 })
 
 -- ZZ and ZQ run `x` and `q!` without the command line. noremap, so the builtin still runs; a user's own
--- mapping is left alone and its quits count as unknown.
+-- mapping is left alone and its quits count as unknown. gzy's own from an earlier run is replaced: it remembers
+-- into that run's `pending`, which this run's QuitPre never reads.
+local desc = 'gzy: detach instead of stopping the server on the last window'
 vim.iter({ ZZ = { name = 'xit', bang = false }, ZQ = { name = 'quit', bang = true } }):each(function(lhs, cmd)
-  if vim.fn.maparg(lhs, 'n') == '' then
+  local existing = vim.fn.maparg(lhs, 'n', false, true)
+  if next(existing) == nil or existing.desc == desc then
     vim.keymap.set('n', lhs, function()
       remember(cmd)
       return lhs
-    end, { expr = true, desc = 'gzy: detach instead of stopping the server on the last window' })
+    end, { expr = true, desc = desc })
   end
 end)
 

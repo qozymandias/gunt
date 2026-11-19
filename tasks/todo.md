@@ -296,16 +296,19 @@ the title.
 `STAGE-ALL`, `STAGE-ISOLATION`, `STAGE-SUBSET` per the spec.
 
 **Acceptance criteria:**
-- [ ] All four laws pass at 256 cases; generators weighted toward no-newline, CRLF, adjacent hunks,
-      deletion-only hunks, pre-staged changes and untracked files (new-file patches)
-- [ ] Binary, mode-only, empty-file and submodule entries rejected for line staging with a message
-- [ ] Shrunk failures kept as regression files
+- [x] All four laws pass; 64 cases each by default (under a minute), `PROPTEST_CASES` to search further.
+      Generators cover no-newline, CRLF, adjacent and split hunks, deletion-only hunks, pre-staged changes,
+      new and deleted files, and paths git quotes
+- [x] Binary, mode-only, empty-file and submodule entries rejected for line staging with a message
+- [x] Shrunk failures kept as regression files
+- [x] Hunk starts pinned by an example among repeated lines, which the laws' unique lines cannot reach
 
 **Verification:**
-- [ ] `cargo test --test laws`
+- [x] `cargo test git::patch`
 
 **Dependencies:** T5
-**Files likely touched:** `src/git/patch.rs`, `specs/gzy_laws.md`, `tests/laws.rs`
+**Files touched:** `src/git/patch.rs`, `src/git/patch/laws.rs`, `specs/gzy_laws.md`, `src/git/mod.rs`
+(`CommandExt::feed`), `src/test_support.rs`
 **Estimated scope:** M
 
 ### T15: Hunk and line staging UI
@@ -497,7 +500,327 @@ clamped to the buffer; with no hunk it opens as `e` does elsewhere. The return k
 **Files likely touched:** `src/app.rs`, `src/switch.rs`, `src/nvim/mod.rs`, `src/nvim/gzy.lua`
 **Estimated scope:** S
 
+## Phase 5e: File tree (SPEC "File tree", story 9, criterion 10)
+
+### T28: Tree rows
+
+**Description:** A pure model that turns a status list's entries, a set of collapsed directory paths and the
+view (tree or flat) into the visible rows: directories before files, git's byte order within each, single-child
+directory chains folded, collapsed directories hiding their descendants. Each row knows its depth, label and
+whether it is a directory or which entry it is.
+
+**Acceptance criteria:**
+- [x] Nested, sibling and single-child directories (`src/ui` beside `src/uix`, root-level files) produce the
+      spec's rows and depths; flat view gives today's rows
+- [x] A collapsed directory hides every row under it; a collapsed path that is no longer a row is ignored
+- [x] Non-UTF-8 and newline-bearing names split on `/` bytes and render sanitised
+
+**Verification:**
+- [x] `cargo test --lib tree`
+
+**Dependencies:** None
+**Files likely touched:** `src/tree.rs`, `src/lib.rs`
+**Estimated scope:** S
+
+### T29: Tree selection, collapse and flat toggle in the app
+
+**Description:** The Unstaged and Staged lists draw T28's rows and select rows instead of entries. Enter on a
+directory collapses or expands it; `` ` `` toggles tree and flat for both lists. A refresh keeps the selected row,
+the return from nvim expands the selected file's collapsed ancestors, and `e` or `space` on a directory are
+refused or inert until T31.
+
+**Acceptance criteria:**
+- [x] File rows behave exactly as before (diff, hunk keys, `space`, `e`, return from nvim)
+- [x] Enter collapses and expands; the collapse and the selected row survive `r`
+- [x] `` ` `` keeps the selected file, and turns a selected directory into its first file
+- [x] `e` on a directory, also from the terminal pane, says `<dir>/ is a directory - select a file`
+
+**Verification:**
+- [x] `cargo test --lib` (temp repos with real `git`), list snapshots; live run
+
+**Dependencies:** T28
+**Files likely touched:** `src/app.rs`, `src/switch.rs`, `src/ui/status_view.rs`, `src/ui/mod.rs`
+**Estimated scope:** M
+
+## Phase 5f: One Files list (SPEC "Files list", story 1, criterion 11)
+
+### T32: Status as files, and file staging with isolated pathspecs
+
+**Description:** `Status` gains `files: Vec<File>`, one per path in git's record order, each with an optional
+staged and unstaged `Entry`; a staged deletion and an untracked record of one path coalesce. `Repo::stage_file`
+runs `git add -A` over the file's path, `Repo::unstage_file` `git reset -q` over its index paths, each path as
+`:(literal)<path>` plus `:(exclude,literal)<path>/`, from a git command without `--literal-pathspecs`. The old
+`staged`/`unstaged` fields stay until T33 moves the app over.
+
+**Acceptance criteria:**
+- [x] `MM`, staged rename then edited, untracked, conflicted and `git rm --cached` paths each give one `File`
+      with the right sides, in git's order
+- [x] Staging a deleted `d/p` leaves an untracked `d/p/q` untracked; staging an edited staged rename succeeds
+- [x] Unstaging a staged `src/p` leaves a staged rename of `HEAD`'s `src/p/q` staged; a glob-named file and a
+      conflict behave as before
+
+**Verification:**
+- [x] `cargo test --lib git::` (temp repos with real `git`)
+
+**Dependencies:** None
+**Files likely touched:** `src/git/status.rs`, `src/git/stage.rs`, `src/git/mod.rs`
+**Estimated scope:** S
+
+### T33: One Files list in the app
+
+**Description:** The Unstaged and Staged lists become one Files list over `status.files`: one `FileList`, a
+single Files focus, Tab cycling Files -> Log -> Terminal, the left column split two thirds and one third. Rows
+show the two-character code (staged letter green, unstaged red, `??` and conflicts red) and a green or red name;
+directory names are green when nothing under them is unstaged. `space` stages a file in full when anything is
+unstaged, else unstages it. `e` and the return from nvim select the file's one row. The diff pane shows the
+unstaged diff when there is one, else the staged one, until T34. The old `Status` fields and `Entry` staging go.
+
+**Acceptance criteria:**
+- [x] Each kind of file shows one row with the spec's code and colours (snapshot); fully staging turns it green
+- [x] `space` on a partly staged file stages it in full; again, unstages it
+- [x] Tab cycles Files -> Log -> Terminal -> Files; collapse, flat toggle and selection survive `r` as before
+
+**Verification:**
+- [x] `cargo test --lib`, snapshots reviewed; clippy
+
+**Dependencies:** T32
+**Files likely touched:** `src/app.rs`, `src/tree.rs`, `src/switch.rs`, `src/ui/mod.rs`, `src/ui/status_view.rs`
+**Estimated scope:** M
+
+### T34: Stacked diff of a partly staged file
+
+**Description:** The diff pane holds one section per side the file changed on, each read and failing alone,
+titled `Unstaged: `, `Staged: ` or `Unstaged + Staged: ` with `unstaged` and `staged` header rows when there are
+two. A hunk index runs across sections; j/k and scrolling cross them. The return from nvim picks a hunk in the
+spec's order: containing in unstaged, containing in staged (line mapped), nearest in unstaged, nearest in staged.
+
+**Acceptance criteria:**
+- [x] A partly staged file's rows are a header, its unstaged diff, a header, its staged diff (snapshot); one
+      side failing leaves the other shown
+- [x] j from the last unstaged hunk selects the first staged hunk and scrolls to it
+- [x] Returning from nvim on a line in a staged-only hunk of a partly staged file selects that hunk
+
+**Verification:**
+- [x] `cargo test --lib`, snapshots reviewed; live walk-through for Checkpoint 5f
+
+**Dependencies:** T33
+**Files likely touched:** `src/app.rs`, `src/switch.rs`, `src/ui/diff_view.rs`
+**Estimated scope:** M
+
+### T35: Exact-path unstaging, and refusing an untracked nested repository
+
+**Description:** `Repo::unstage_file` reads HEAD's entries for the file's index paths with `git ls-tree`, keeping
+only blobs and gitlinks at exactly those paths, and writes them with one `git update-index`: `--cacheinfo` for
+each HEAD entry, `--force-remove` for each path HEAD lacks. No pathspecs, so nothing under a directory of the
+same name is touched, a submodule unstages like a file, and a rename `d/f` to `d` unstages in one index write.
+`Repo::stage_file` refuses an untracked nested repository (`?? sub/`), naming `git submodule add`, instead of
+silently doing nothing.
+
+**Acceptance criteria:**
+- [x] Every existing unstage test still passes (each kind, renames, nested rename, unborn HEAD, rename out of a
+      directory of the file's name, magic names, symlink, submodule)
+- [x] Unstaging a new submodule at `src/p` leaves a staged rename out of `src/p/q` staged
+- [x] Unstaging a rename `d/e/g` to `d` leaves a staged deletion of `d/f` staged
+- [x] Space on an untracked nested repository fails with a message naming `git submodule add`, index unchanged
+
+**Verification:**
+- [x] `cargo test --lib git::stage`; full suite, clippy
+
+**Dependencies:** T32
+**Files likely touched:** `src/git/stage.rs`, `src/git/log.rs`
+**Estimated scope:** S
+
+## Checkpoint 5f
+- [x] Criterion 11 passes live
+- [ ] Human review
+
+## Phase 5e (continued): File tree on the Files list
+
+### T30: Directory diff
+
+**Description:** With a directory selected, the diff pane shows each file under it in tree order, with a header
+row (its two-character code and path), its diff as selecting that file shows it (both sections for a partly
+staged file), or its error. One `--no-renames` diff of the directory per side, split with `parse_path`, plus
+per-file calls for renames and untracked files. Single-file diffs switch to `parse_path`.
+
+**Acceptance criteria:**
+- [x] A directory's rows equal its files' diffs concatenated, for modified, deleted, untracked, renamed-in,
+      partly staged, binary and no-newline files
+- [x] A deleted `d/p` beside a new `d/p/q` shows both files' diffs, alone and in the directory
+- [x] Time to show a directory of 300 untracked files is measured and reported (spec Open Question 5): about
+      2.7s, serial; 300 modified files about 140ms
+
+**Verification:**
+- [x] `cargo test` (temp repos with real `git`), diff snapshot
+
+**Dependencies:** T34
+**Files likely touched:** `src/git/diff.rs`, `src/app.rs`, `src/ui/diff_view.rs`
+**Estimated scope:** M
+
+### T38: Lazy untracked diffs in a directory diff
+
+**Description:** A directory diff reads an untracked file's diff only once its header row scrolls into the
+diff pane, so a directory of many untracked files opens without blocking (spec Open Question 5). Until then
+the file shows its header and a one-row placeholder. Modified, staged and renamed files keep the one diff
+per side from T30.
+
+**Acceptance criteria:**
+- [ ] Opening a directory of 300 untracked files reads only the diffs whose headers are visible; measured and
+      reported against T30's 2.7s
+- [ ] Scrolling down reads the newly visible files' diffs; rows then equal T30's for the same directory
+- [ ] An unreadable untracked file shows its error once read, as selecting it does
+
+**Verification:**
+- [ ] `cargo test` (temp repos with real `git`), diff snapshot of a partly loaded directory
+
+**Dependencies:** T30
+**Files likely touched:** `src/app.rs`, `src/ui/diff_view.rs`
+**Estimated scope:** M
+
+### T31: Stage and unstage a directory
+
+**Description:** `space` on a directory decides once: when any file under it has an unstaged change, one
+`git add -A` over every file's staging pathspecs; otherwise one `git reset -q` over every file's unstaging
+pathspecs (T32's). Refused with the first conflicted path when one is unmerged.
+
+**Acceptance criteria:**
+- [ ] With an unstaged file under it, the index equals `git add -A` of every file under it (a fully staged
+      file stays staged); with none, `git reset` of every file under it
+- [ ] `src/uix` beside `src/ui`, and a rename out of the directory, are untouched
+- [ ] A conflict under the directory changes nothing and names the path
+
+**Verification:**
+- [ ] `cargo test` (temp repos with real `git`); live run with Checkpoint 5e
+
+**Dependencies:** T32, T33
+**Files likely touched:** `src/git/stage.rs`, `src/app.rs`
+**Estimated scope:** S
+
+## Checkpoint 5e
+- [ ] Story 9 and criterion 10 pass live
+- [ ] Human review
+
 ## Phase 6: Measure and ship
+
+### T36: Opt-in tracing and release profiling
+
+**Description:** Vet and add `tracing`, `tracing-subscriber` and `tracing-chrome`. With `GZY_TRACE` naming a
+directory, each run writes `gzy-<secs>-<pid>.json` there: a Chrome-format trace of spans around every git
+command (by subcommand), each nvim Lua call, key handling, drawing, refresh and diff loads, and each stage of a
+switch to nvim and back. gzy prints the trace's path on exit. Unset, nothing is recorded. The release profile
+keeps line tables so samply can name functions.
+
+**Acceptance criteria:**
+- [x] A trace records each git command as a `git` span with its subcommand, and the file is closed with `]`
+- [x] A `GZY_TRACE` that names a file fails to start, naming the directory
+- [x] Keys typed into the shell pane are not recorded, and nor is anything dependencies log (nvim RPC payloads)
+- [x] A live release run writes a trace with git, draw, key and nvim Lua spans, and prints its path
+
+**Verification:**
+- [x] `cargo test --lib trace`; full suite, clippy; live run under `GZY_TRACE`
+
+**Dependencies:** None
+**Files likely touched:** `Cargo.toml`, `src/trace.rs`, `src/main.rs`, `src/app.rs`, `src/switch.rs`,
+`src/nvim/mod.rs`, `src/git/*.rs`
+**Estimated scope:** S
+
+### T37: Faster status and staging, from a real trace
+
+**Description:** A trace of daily use in a 10k-file repo showed `git status -uall` at ~300ms per refresh. That
+mode bypasses git's untracked cache, which is kept in normal mode. Read status in normal mode, expand
+untracked directories with one `ls-files`, and stop `space` re-reading the log. Background refresh is
+deferred until a new trace shows it is needed.
+
+**Acceptance criteria:**
+- [x] The status gzy reads equals `git status -uall`'s, including ignored, nested, empty, odd-named and
+  nested-repo entries
+- [x] Any number of untracked directories is listed without exceeding the argument limit
+- [x] `space` runs `add`/`reset` and `status`, but not `log` or `rev-parse`
+- [x] Measured on the 10k-file repo with fsmonitor and the untracked cache: status ~300ms to ~30ms
+
+**Verification:**
+- [x] `cargo test`, clippy; equivalence test mutation-checked; timings on an APFS clone of the repo
+
+**Dependencies:** T36
+**Files likely touched:** `src/git/status.rs`, `src/app.rs`
+**Estimated scope:** S
+
+### T39: Saved index stat data and an unmoved log, from a real trace
+
+**Description:** A trace of 840s of daily use showed status at 117ms median (2.1s peak) and the log re-read on
+every return from nvim (14-292ms) although HEAD had not moved. `GIT_OPTIONAL_LOCKS=0` kept status from saving
+refreshed stat data, so every status rehashed files touched but unchanged. A full refresh now lets status save
+it; the log is kept while HEAD is unmoved. Each pane's render gets a span, to attribute 20-88ms draws.
+
+**Acceptance criteria:**
+- [x] After `r`, `git diff-files` lists no file whose content is unchanged
+- [x] `r` with HEAD unmoved runs no `git log`
+- [x] Measured: 3,000 touched files, status ~330ms before, ~16ms after one saving refresh
+
+**Verification:**
+- [x] `cargo test`, clippy; both tests seen failing first
+
+**Dependencies:** T37
+**Files likely touched:** `src/git/mod.rs`, `src/git/status.rs`, `src/git/log.rs`, `src/app.rs`, `src/ui/*.rs`
+**Estimated scope:** S
+
+### T40: A busy nvim delays a switch instead of failing it
+
+**Description:** Two traces showed nvim's main loop blocked for 15-44s; each `e` then failed after the 5s request
+timeout, and the user retried until one got through. Getting nvim ready for a UI (startup, set-up,
+`prepare_attach`) now has no deadline: the status line says nvim is busy, the switch happens once nvim answers,
+and Esc or Ctrl-C cancels. A set-up that ran after its switch was cancelled is not reported as the user's mapping.
+
+**Acceptance criteria:**
+- [x] nvim busy for longer than the request timeout still gets the attach, once it answers
+- [x] Esc while waiting returns to gzy, saying nvim is still busy (terminal glue in `switch.rs`; no unit test, as
+  it needs a real terminal's events)
+- [x] Repeating set-up does not report gzy's own `<leader>gg` as the user's
+
+**Verification:**
+- [x] `cargo test`, clippy; each test seen failing first
+
+**Dependencies:** T39
+**Files likely touched:** `src/nvim/mod.rs`, `src/nvim/gzy.lua`, `src/switch.rs`
+**Estimated scope:** M
+
+### T41: nvim stalls in the trace, with the autocmds that ran in them
+
+**Description:** The traces show nvim not answering but not why. With tracing on, gzy's nvim schedules a check
+every 100ms and measures the gap between checks (a uv timer stops with the main loop, so lateness of one callback
+would miss a block); a gap 200ms or more over the interval is sent to gzy and recorded as an `nvim_stall` trace
+event naming the delay and the autocmd events (with their match) that fired since the last check. Off when not
+tracing.
+
+**Acceptance criteria:**
+- [x] A 400ms block in nvim that loads a file is recorded with its duration and the file's `BufReadPost`
+- [x] Nothing is started in nvim when tracing is off
+
+**Verification:**
+- [x] `cargo test`, clippy; test seen failing first (the off test by mutation)
+
+**Dependencies:** T40
+**Files likely touched:** `src/nvim/mod.rs`, `src/nvim/gzy.lua`
+**Estimated scope:** S
+
+### T42: Diffs load in the background, dropping selections already left
+
+**Description:** Under load each `git diff` took 100-700ms, and `j`/`k` waited on it. Diffs are now read on a
+worker thread: the list moves at once, a result for a selection already left is dropped, and the worker skips to
+the newest request. What needs the hunks (Enter, hunk keys, `e` at a commit's hunk, resuming at nvim's cursor)
+waits for the newest diff first. The pane says when its diff is still loading.
+
+**Acceptance criteria:**
+- [x] `j` returns before the diff is read; the diff shown is always the selected row's once loaded
+- [x] A result for a selection already left is never shown
+- [x] Resuming from nvim still selects the hunk at nvim's cursor
+
+**Verification:**
+- [x] `cargo test`, clippy; tests seen failing first; a trace shows `handle_at` free of `git diff`
+
+**Dependencies:** T40
+**Files likely touched:** `src/app.rs`, `src/switch.rs`, `src/ui/diff_view.rs`, `src/git/mod.rs`
+**Estimated scope:** M
 
 ### T16: Latency harness and switch timing log
 

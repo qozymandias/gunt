@@ -14,16 +14,13 @@ use ratatui::{
     text::Line,
 };
 
-use crate::{
-    app::{App, Focus, Keys, Pane},
-    git::diff::Side,
-};
+use crate::app::{App, Focus, Keys, Pane};
 
 impl App {
     fn hints(&self) -> &'static str {
         match (self.pane, self.focus) {
-            (Pane::Files, Focus::Status(_)) => {
-                "j/k move  enter hunks  e edit  space stage  tab pane  ^d/^u scroll  r refresh  q quit"
+            (Pane::Files, Focus::Files) => {
+                "j/k move  enter hunks/fold  e edit  space stage  ` tree  tab pane  ^d/^u scroll  r refresh  q quit"
             }
             (Pane::Files, Focus::Log) if self.log.files.is_some() => {
                 "j/k move  enter hunks  e edit  esc log  tab pane  ^d/^u scroll  r refresh  q quit"
@@ -39,6 +36,8 @@ impl App {
 }
 
 impl App {
+    /// Builds the frame; the rest of `draw` is writing what changed to the terminal.
+    #[tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, frame: &mut Frame) {
         // A third of the height for the terminal, but never fewer rows than its borders and one line.
         let terminal_rows = (frame.area().height / 3).max(3);
@@ -50,9 +49,9 @@ impl App {
         .areas(frame.area());
         let [lists, diff] =
             Layout::horizontal([Constraint::Percentage(35), Constraint::Fill(1)]).areas(main);
-        let [unstaged, staged, log] = Layout::vertical([Constraint::Fill(1); 3]).areas(lists);
-        self.render_list(frame, unstaged, Side::Unstaged);
-        self.render_list(frame, staged, Side::Staged);
+        let [files, log] =
+            Layout::vertical([Constraint::Fill(2), Constraint::Fill(1)]).areas(lists);
+        self.render_files(frame, files);
         self.render_log(frame, log);
         self.render_diff(frame, diff);
         self.render_terminal(frame, terminal);
@@ -128,6 +127,8 @@ mod tests {
         Terminal,
         backend::TestBackend,
         crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+        layout::Rect,
+        style::Color,
     };
 
     use super::*;
@@ -155,8 +156,109 @@ mod tests {
         repo.write("added.txt", "a\n");
         repo.git(["add", "added.txt"]);
         let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+        app.settle_diff();
 
         insta::assert_snapshot!(draw(&mut app, 72, 17).backend());
+    }
+
+    #[test]
+    fn a_partly_staged_file_stacks_its_unstaged_then_staged_diff() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "one\ntwo\n");
+        repo.commit_all();
+        repo.write("f.txt", "one\nTWO\n");
+        repo.git(["add", "f.txt"]);
+        repo.write("f.txt", "ONE\nTWO\n");
+        let mut app = repo.app();
+
+        insta::assert_snapshot!(draw(&mut app, 72, 17).backend());
+    }
+
+    #[test]
+    fn each_file_is_one_row_with_its_staged_letter_green_and_unstaged_red() {
+        let repo = TempRepo::new();
+        ["both.txt", "gone.txt", "del.txt"]
+            .into_iter()
+            .for_each(|path| repo.write(path, "1\n"));
+        repo.commit_all();
+        repo.write("both.txt", "2\n");
+        repo.git(["add", "both.txt"]);
+        repo.write("both.txt", "3\n");
+        repo.git(["rm", "-q", "--cached", "gone.txt"]);
+        std::fs::remove_file(repo.path().join("del.txt")).unwrap();
+        repo.write("added.txt", "a\n");
+        repo.write("done/s.txt", "s\n");
+        repo.write("mix/x.txt", "x\n");
+        repo.git(["add", "added.txt", "done", "mix"]);
+        repo.write("mix/y.txt", "y\n");
+        repo.write("new.txt", "n\n");
+        let mut app = repo.app();
+
+        let terminal = draw(&mut app, 80, 30);
+
+        insta::assert_snapshot!(coloured(&terminal, Rect::new(0, 0, 28, 13)));
+    }
+
+    #[test]
+    fn a_directory_is_green_beside_an_unstaged_file_of_its_name() {
+        let repo = TempRepo::new();
+        repo.write("p/x", "x\n");
+        repo.git(["add", "p/x"]);
+        // Its worktree copy hidden from status, so a file can take the directory's name.
+        repo.git(["update-index", "--skip-worktree", "p/x"]);
+        std::fs::remove_dir_all(repo.path().join("p")).unwrap();
+        repo.write("p", "f\n");
+        let mut app = repo.app();
+
+        let terminal = draw(&mut app, 80, 20);
+
+        insta::assert_snapshot!(coloured(&terminal, Rect::new(0, 0, 28, 5)));
+    }
+
+    /// Each row of `area` as drawn, then a row marking its cells' colours: `g` green, `r` red, `.` neither.
+    fn coloured(terminal: &Terminal<TestBackend>, area: Rect) -> String {
+        let buffer = terminal.backend().buffer();
+        area.rows()
+            .flat_map(|row| {
+                let cells = row
+                    .columns()
+                    .map(|at| &buffer[(at.x, at.y)])
+                    .collect::<Vec<_>>();
+                let text = cells.iter().map(|cell| cell.symbol()).collect::<String>();
+                let mask = cells
+                    .iter()
+                    .map(|cell| match cell.fg {
+                        Color::Green => 'g',
+                        Color::Red => 'r',
+                        _ => '.',
+                    })
+                    .collect::<String>();
+                [text, mask]
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn status_lists_as_trees_with_folded_chains_a_collapsed_directory_and_a_rename() {
+        let repo = TempRepo::new();
+        repo.write("src/ui/old.rs", "o\n");
+        repo.write("src/uix/a.rs", "a\n");
+        repo.commit_all();
+        repo.git(["mv", "src/ui/old.rs", "src/ui/new.rs"]);
+        repo.write("src/uix/a.rs", "A\n");
+        repo.write("docs/guide/intro.md", "i\n");
+        repo.write("lib/x.rs", "x\n");
+        repo.write("lib/y/z.rs", "z\n");
+        repo.write("notes.txt", "n\n");
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+        app.handle(KeyEvent::from(KeyCode::Enter));
+        app.settle_diff();
+
+        insta::assert_snapshot!(draw(&mut app, 100, 36).backend());
     }
 
     #[test]
@@ -185,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn the_focused_log_shows_hash_and_subject_under_the_staged_list() {
+    fn the_focused_log_shows_hash_and_subject_under_the_files_list() {
         let repo = TempRepo::new();
         repo.git(["commit", "-q", "--allow-empty", "-m", "first"]);
         repo.git([
@@ -196,7 +298,6 @@ mod tests {
             "second\tsubject\n\nbody",
         ]);
         let mut app = repo.app();
-        app.handle(KeyEvent::from(KeyCode::Tab));
         app.handle(KeyEvent::from(KeyCode::Tab));
         app.handle(KeyEvent::from(KeyCode::Char('j')));
 
@@ -217,11 +318,31 @@ mod tests {
         repo.git(["commit", "-q", "-m", "second"]);
         let mut app = repo.app();
         app.handle(KeyEvent::from(KeyCode::Tab));
-        app.handle(KeyEvent::from(KeyCode::Tab));
         app.handle(KeyEvent::from(KeyCode::Enter));
         app.handle(KeyEvent::from(KeyCode::Char('j')));
+        app.settle_diff();
 
         insta::assert_snapshot!(draw(&mut app, 72, 20).backend());
+    }
+
+    #[test]
+    fn a_renamed_file_in_an_open_commit_shows_its_origin_not_the_files_lists() {
+        let repo = TempRepo::new();
+        repo.write("a", "1\n2\n3\n4\n");
+        repo.write("x", "x\n");
+        repo.git(["add", "-A"]);
+        repo.git(["commit", "-q", "-m", "first"]);
+        repo.git(["mv", "a", "b"]);
+        repo.write("b", "1\n2\n3\nfour\n");
+        repo.git(["add", "-A"]);
+        repo.git(["commit", "-q", "-m", "second"]);
+        repo.git(["mv", "x", "y"]);
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Tab));
+        app.handle(KeyEvent::from(KeyCode::Enter));
+        app.settle_diff();
+
+        insta::assert_snapshot!(draw(&mut app, 72, 16).backend());
     }
 
     #[test]
@@ -361,6 +482,22 @@ mod tests {
             "{screen}"
         );
         insta::assert_snapshot!(terminal.backend());
+    }
+
+    #[test]
+    fn a_directory_shows_each_files_code_and_path_above_its_diff() {
+        let repo = TempRepo::new();
+        repo.write("d/f.txt", "one\ntwo\n");
+        repo.write("old.txt", "x\n");
+        repo.commit_all();
+        repo.write("d/f.txt", "one\nTWO\n");
+        repo.git(["add", "d/f.txt"]);
+        repo.write("d/f.txt", "ONE\nTWO\n");
+        repo.git(["mv", "old.txt", "d/new.txt"]);
+        repo.write("d/u.txt", "u\n");
+        let mut app = repo.app();
+
+        insta::assert_snapshot!(draw(&mut app, 72, 32).backend());
     }
 
     #[test]

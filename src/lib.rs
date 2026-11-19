@@ -1,8 +1,11 @@
 pub mod app;
+mod diff_load;
 pub mod git;
 pub mod nvim;
 mod switch;
 pub mod terminal;
+pub mod trace;
+mod tree;
 pub mod ui;
 mod version;
 

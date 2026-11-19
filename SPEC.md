@@ -14,7 +14,8 @@ plain, exactly as `nvim <file>` would show the file.
 
 ### User stories
 
-1. I open `gzy` in a repo and see unstaged and staged files.
+1. I open `gzy` in a repo and see every changed file in one Files list, as lazygit shows them: red while it
+   has unstaged changes, green once it is fully staged.
 2. I select a file and see its diff, with the same treesitter highlighting and colourscheme my nvim uses for
    that language.
 3. I stage or unstage a whole file, a hunk, or a selection of lines.
@@ -32,6 +33,9 @@ plain, exactly as `nvim <file>` would show the file.
 8. I Tab to the Log list and browse the current branch's commits. Enter on one lists the files it changed;
    selecting a file shows that commit's diff of it in the diff pane, as gzy shows any diff. `e` opens the file
    in nvim at the selected hunk's line, and I come back to the same commit file. Esc returns to the log.
+9. The Files list groups files by directory, as lazygit's file tree does. Enter on a directory collapses or
+   expands it, `space` stages or unstages everything under it, and the diff pane shows every file under it.
+   `` ` `` switches the list between the tree and a flat list of full paths.
 
 ### Core flows
 
@@ -55,12 +59,12 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 3. Restore the terminal (leave alternate screen, disable raw mode).
 4. Spawn `nvim --remote-ui --server <sock>` on the inherited TTY and await its exit.
 5. On exit: read the server's current buffer path and cursor line over RPC. If the buffer is modified, map
-   the buffer line to a disk line and show `<path>: unsaved changes in nvim`. Refresh status and diff, then
-   select a hunk for that line, in this order: a hunk containing it in the pane `e` was pressed from
-   (unstaged or staged, mapping the line to index coordinates for the staged pane); a hunk containing it in
-   the other pane; the nearest hunk (`FileDiff::hunk_at`) in the originating pane, or in the other pane when
-   only that one lists the file (selected even when its diff fails, so the diff pane shows why). Re-enter the
-   TUI and draw.
+   the buffer line to a disk line and show `<path>: unsaved changes in nvim`. Refresh status and diff, then,
+   when the Files list has that file, select its row (expanding its collapsed directories) and a hunk for
+   that line, in this order: a hunk containing it in the unstaged section; a hunk containing it in the staged
+   section (the line mapped to index coordinates); the nearest hunk (`FileDiff::hunk_at`) in the unstaged
+   section, else in the staged section. The row is selected even when its diff fails, so the diff pane shows
+   why. Re-enter the TUI and draw.
 
 **nvim to gzy**
 - `<leader>gg` (normal mode) runs `:detach`. Mapped by gzy over RPC after the server reaches `VimEnter`, so
@@ -107,10 +111,16 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   SIGKILL) takes the server with it, and nvim removes its own `v:servername` socket. gzy owns no socket.
   The remote UI attaches through `v:servername`.
 - The server starts in the background: gzy draws at once, and the first `e` waits for nvim to finish
-  startup (`v:vim_did_enter`), showing that it is waiting. A quit does not wait (see below).
-- Every RPC request gzy blocks on has a timeout. A server that does not answer (a plugin blocked on a
+  startup (`v:vim_did_enter`). A quit does not wait (see below).
+- Every other RPC request gzy blocks on has a timeout. A server that does not answer (a plugin blocked on a
   prompt) is reported in the status line, never a hung gzy. The startup requests run in the background
-  without one, since a heavy config can hold nvim past it; waiting on startup has its own limit instead.
+  without one, since a heavy config can hold nvim past it.
+- `e` has no deadline: nvim answers only once its main loop is free, so a busy nvim delays the switch rather
+  than failing it. Past a quarter of a second the status line says what it waits for (`waiting for nvim to
+  start - Esc cancels`, `nvim is busy - waiting, Esc cancels`); Esc or Ctrl-c gives up with `nvim is still
+  busy - e tries again` (or `still starting`), and other keys are dropped. nvim exiting meanwhile ends the
+  wait. A cancelled request still runs in nvim later; the next `e` supersedes its edit, and its set-up
+  (`<leader>gg`) is not then mistaken for the user's mapping.
 - Quitting gzy first asks the server for modified buffers. If any exist, gzy lists them and offers: return
   to nvim, write all, or discard and quit. Only then is the server stopped. A server that never finished
   starting has had no `e`, so it holds no edits and is stopped without asking.
@@ -164,8 +174,7 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   A reader thread drains the pty into a `vt100` parser continuously, including while gzy is suspended in nvim,
   so the shell never blocks on a full pty buffer and its output is on screen on return. A writer thread feeds
   it keys, so a program that is not reading its input cannot block gzy.
-- Focus: Tab cycles Unstaged -> Staged -> Log -> Terminal -> Unstaged (Log since the log pane); BackTab
-  reverses. Focusing the terminal
+- Focus: Tab cycles Files -> Log -> Terminal -> Files; BackTab reverses. Focusing the terminal
   only highlights it: gzy keys (`q`, `e`, `r`, Ctrl-c, Tab) still act, `e` on the file last selected in a
   list. Enter on the focused terminal enters input mode.
 - Input mode: every key goes to the shell, encoded as xterm sends it (Tab, `q`, Ctrl-c, arrows honouring
@@ -193,8 +202,8 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   prompt on quit when a job is still running in the shell.
 
 **Log pane**
-- Layout: a third list in the left column under Staged; the three lists share the column's height equally.
-  Tab cycles Unstaged -> Staged -> Log -> Terminal -> Unstaged; BackTab reverses.
+- Layout: a second list in the left column under Files; Files takes two thirds of the column's height, the
+  log one third. Tab cycles Files -> Log -> Terminal -> Files; BackTab reverses.
 - Commits: the history of `HEAD` in `git log` order, one row each: abbreviated hash, then subject. Read with
   `git log -z` and a NUL-separated `--format` (full hash, abbreviated hash, subject), 200 at a time
   (`--skip`). The first page resolves `HEAD` to a full commit id and every later page walks from that id, so
@@ -204,8 +213,10 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   read again from the current `HEAD`, as many pages as were loaded, and one more if the selected commit is
   not among them. The selected commit stays selected by full hash; when it is no longer among them (a reset
   or branch switch), the top row is selected and an open commit's files are closed back to the log.
+  Staging or unstaging (`space`) re-reads the status only: it cannot move `HEAD`, so a commit made outside
+  gzy appears in the log on the next refresh.
 - Enter on a commit replaces the list with that commit's changed files (title: abbreviated hash and subject),
-  each with its status letter as in the other lists (renames `old -> new`). Esc returns to the log with the
+  each with its status letter as in the Files list (renames `old -> new`). Esc returns to the log with the
   commit still selected. The files and diffs compare the commit with its first parent (a merge shows what it
   brought into the branch); a root commit compares with the empty tree, whose id comes from
   `git hash-object -t tree /dev/null` so SHA-256 repos work. Files:
@@ -214,7 +225,7 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   (`DIFF_FLAGS`: no colour, external or textconv drivers, short submodules, fixed context), both paths for a
   rename and the selected file's section picked out as `FileDiff::parse_rename` does (a pathspec also matches
   a directory's contents, so `a` can bring in `a/c`). It is shown and navigated in the diff pane exactly as
-  the other lists' diffs (hunk keys, scrolling). Highlighting, once T13 lands, takes old from the parent and
+  the Files list's diffs (hunk keys, scrolling). Highlighting, once T13 lands, takes old from the parent and
   new from the commit.
 - `e` on a commit file opens the worktree file as `e` does elsewhere (refused when the worktree no longer has
   it). When the diff has a hunk (binary, mode-only, empty and pure-rename changes have none), gzy then puts
@@ -225,6 +236,75 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 - Read-only: staging keys do nothing in the log or a commit's files.
 - A failing git command shows its error in the diff pane (for a file) or in place of the list (for the log or
   a commit's files), never a crash.
+
+**Files list**
+- One list, titled `Files (<n>)` with `n` the number of paths, replaces the Unstaged and Staged lists: one
+  row per path git's status reports, in its order. A row's code is two characters, as lazygit and porcelain
+  show them: the staged change's letter in green (a space when the index matches `HEAD`), then the unstaged
+  change's letter in red (a space when the worktree matches the index). Untracked is `??` and a conflict its
+  two-letter code (`UU`), both red. Records for the same path coalesce into one row at the first one's
+  place: a staged deletion with the path untracked again (`git rm --cached`) is green `D`, red `?`, with
+  both diff sections; `??` is only for an untracked path with no staged change. The name is green when the
+  file has no unstaged change, else red; a rename shows `<from> -> <name>`, `<from>` being the staged
+  rename's full original path.
+- Diff: a file changed on one side shows that side's diff as before, titled `Unstaged: <path>` or
+  `Staged: <path>`. A file changed on both is titled `Unstaged + Staged: <path>` and stacks two sections,
+  each opened by a header row (`unstaged`, `staged`): its unstaged diff, then its staged diff, each read,
+  highlighted and failing exactly as alone. j/k walk the hunks of both sections in order; `^d`/`^u` scroll.
+- Diffs are read on a worker thread, so moving through a list never waits on git. Until the selected row's
+  diff is read, the pane keeps the last diff, titled `Diff (loading)`. The worker skips requests already
+  superseded, and a diff for a row already left is never shown. Keys that act on the hunks (Enter, the hunk
+  keys, `e` at a commit's hunk) and the return from nvim wait for the selected row's diff first. Traced, the
+  reads appear on the worker's thread.
+- `space`: a file with an unstaged change (untracked included) is staged in full; a file with only staged
+  changes is unstaged. A conflicted file is refused as before. Staging is `git add -A` over the file's path
+  alone (a staged rename's original path is in neither the index nor the worktree, its deletion already
+  staged, and `git add` fails on a pathspec matching nothing). Unstaging is `git reset -q` over the file's
+  index paths (its path, and a staged rename's original path). In both, each path is `:(literal)<path>`
+  followed by `:(exclude,literal)<path>/`: a pathspec also matches entries under a directory of that name
+  (an untracked `d/p/q` beside a deleted `d/p`, or `HEAD`'s source of a rename out of it), and the exclude
+  keeps them out (checked live with git 2.56.0). These commands run without `--literal-pathspecs`, which
+  turns the exclude off, and with `GIT_LITERAL_PATHSPECS` unset.
+- A submodule's row stays red while its contents are modified or untracked: `space` can stage only its
+  commit (the gitlink), and the rest is done inside the submodule (git-scm.com/docs/git-status: such content
+  "cannot be added via git add in the superproject").
+- `e` from the Files list, and the return from nvim, behave as in the flows above.
+
+**File tree**
+- Applies to the Files list; the Log's commit files stay flat. The tree is the default view. `` ` `` in the
+  Files list switches it between tree and flat (git's order, full-path rows), for this run of gzy only.
+- Rows: the paths (a rename's new path) build a tree of directories and files. A directory comes
+  before the files beside it; directories, and files, are each in git's byte order of their paths. A
+  directory whose only child is a directory shares its row with it (`src/ui`), repeatedly. Each row is
+  indented two columns per level. A directory row is a glyph, U+25BE when expanded and U+25B8 when
+  collapsed, then its name (the folded chain relative to its parent row), green when no file under it has
+  an unstaged change, else red. A file row is as above.
+- Collapse: Enter on a directory row collapses or expands it, hiding or showing every row under it. The
+  list keeps its set of collapsed directories by full path across refreshes. A path that stops being a
+  directory row is forgotten, so it comes back expanded.
+- Selection is a row: a file by path or a directory by path. A refresh keeps the selected row where it is
+  still listed, else the same index clamped. Switching to flat keeps a selected file and turns a selected
+  directory into its first file in tree order; switching to the tree keeps the file and expands its
+  collapsed ancestors. Selecting a file for gzy's own reasons (the return from nvim) expands its collapsed
+  ancestors first.
+- Directory diff: the diff pane, titled `<dir>/ (<n> files)` (`1 file` for one), shows each file under the directory
+  (collapsed ones too) in tree order: a header row with its two-character code and full path, then its diff
+  exactly as selecting that file shows it (both sections for a file changed on both), or its error. It is
+  read with one diff of the directory per side through the existing side-aware command (`DIFF_FLAGS`,
+  `--cached --diff-filter=u` for staged, renames off), split per file as `FileDiff::parse_path` does, plus the existing
+  per-file call for each rename and each untracked file. A single file's diff picks its section out with
+  `parse_path` too, as a commit file's does: a deleted file `d/p` beside a new `d/p/q` otherwise fails as
+  more than one file, since a pathspec matches a directory's contents. Hunk keys do not apply (Enter
+  collapses); `^d`/`^u` scroll.
+- `space` on a directory: decides once for the whole directory, then applies that to every file under it.
+  When any file under it has an unstaged change, stages every file under it in one `git add -A`; otherwise
+  unstages every file under it in one `git reset -q`. The pathspecs are those a single file's `space` uses
+  for that operation, for every file under it. A fully staged file beside an unstaged one is therefore left
+  staged, not unstaged as its own `space` would. The directory itself is not a pathspec: it would also
+  reset the source of a rename out of the directory, listed elsewhere. With a merge conflict under it,
+  nothing changes and the status line names the first conflicted path, as `space` on that file would.
+- `e` on a directory row says `<dir>/ is a directory - select a file`; so does `e` from the terminal pane
+  when the Files list was the last focused list and has a directory selected.
 
 ## Tech Stack
 
@@ -237,12 +317,22 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 - Terminal pane: portable-pty 0.9, vt100 0.16 (the version tui-term renders), tui-term 0.3 (ratatui widget
   over a `vt100::Screen`). Each vetted when added. Also used by the latency harness. Key encoding to xterm
   sequences is hand-rolled: none of these crates encodes input.
-- External: `git` >= 2.15 (porcelain v2 `-z`, and `GIT_OPTIONAL_LOCKS` so status never takes `index.lock`;
-  checked at startup), `nvim` >= 0.11.
+- External: `git` >= 2.15 (porcelain v2 `-z`, and `GIT_OPTIONAL_LOCKS` so reads never take `index.lock`;
+  checked at startup), `nvim` >= 0.11. The exception is the status of a full refresh (`r`, back from nvim, out
+  of the terminal pane): it runs under git's default (or the user's own `GIT_OPTIONAL_LOCKS`), saving the stat
+  data it refreshed, else every later status rehashes each file touched but unchanged since the index was last
+  written. Measured: 3,000 such files, ~330ms per status before, ~16ms after. A git command the user runs at
+  that instant can fail on `index.lock`. Status is read with `--untracked-files=normal`, so git's untracked
+  cache (stored in that mode by default) is used. The untracked directories it reports are expanded with
+  `git ls-files --others --exclude-standard`, batched under 256 KiB of pathspecs per call, giving the same
+  file list as `--untracked-files=all`.
 - Licence: MIT OR Apache-2.0.
 
 Git operations shell out to the `git` CLI so the user's config, hooks, filters, attributes and fsmonitor
-apply. Line staging generates a patch and runs `git apply --cached` (unstaging: `--reverse`).
+apply. Line staging generates a patch and runs `git apply --cached` (unstaging: `--reverse`). The patch carries
+lines only: a mode change on the same file stays unstaged until the whole file is staged. A diff prints each
+run of changed lines as its `-` lines then its `+` lines, so unstaging a `-` line of a run whose `+` lines stay
+staged puts it back before them, wherever it was; lazygit's line staging has the same limit.
 
 ## Commands
 
@@ -253,6 +343,9 @@ Test:     cargo test
 Lint:     cargo clippy --all-targets -- -D warnings
 Format:   cargo fmt --check
 Timing:   GZY_LOG=switch cargo run -- [path]   (writes switch timings to the gzy log file)
+Trace:    GZY_TRACE=<dir> gzy [path]   (writes a Chrome-format trace of gzy's spans to <dir>; open in ui.perfetto.dev)
+          (also nvim_stall events: nvim's main loop 200ms+ late, with the autocmds that fired meanwhile)
+Profile:  samply record gzy [path]     (release builds keep line tables, so samples name functions and lines)
 ```
 
 ## Project Structure
@@ -337,10 +430,11 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
   never as raw `.git/index` bytes, which carry cache metadata. Line laws apply to text files with at least
   one hunk; mode-only changes, empty files, binary files and submodules are file-level only and covered by
   example tests.
-  - `STAGE-ROUNDTRIP`: staging any line selection then unstaging the same selection restores the
-    `ls-files --stage` entries exactly.
-  - `STAGE-ALL`: staging every line of every hunk of a file produces the same entry for that file as
-    `git add <path>`.
+  - `STAGE-ROUNDTRIP`: staging any line selection then unstaging the lines it changed restores the
+    `ls-files --stage` entries exactly, wherever the staged diff can show those lines in their order (the
+    exceptions are listed with the law).
+  - `STAGE-ALL`: staging every line of every hunk of a file whose mode is unchanged produces the same entry
+    for that file as `git add <path>`.
   - `STAGE-ISOLATION`: staging a selection never changes the worktree, and never changes the entries of
     other files.
   - `STAGE-SUBSET`: diffing the file's index blob before and after staging selection S yields exactly the
@@ -400,7 +494,7 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
 7. On the last return, nvim's cursor line maps to the hunk containing it, or to the nearest hunk when the
    line is outside all hunks.
 8. Terminal pane, walked through live in tmux:
-   - Tab from Log focuses the terminal; Tab again focuses Unstaged. Focused but not in input mode, `q`
+   - Tab from Log focuses the terminal; Tab again focuses Files. Focused but not in input mode, `q`
      and `e` act as gzy keys.
    - After Enter, `q`, Tab, Ctrl-c and a single Esc reach the shell; Esc Esc returns to gzy keys and the
      status shows a file created from the shell.
@@ -422,6 +516,26 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
      (`-m` for the merge) lists for it, and each file's diff matches its patch hunk for hunk.
    - `e` on a hunk in a commit file opens nvim on that file at the hunk's line; returning selects the same
      commit file and hunk. Esc returns to the log on the same commit.
+10. File tree, by tests against temp repos with real `git`, then walked through live:
+   - A repo with nested, single-child and sibling directories (including `src/ui` beside `src/uix`) renders
+     the rows above; Enter collapses and expands, and the collapse survives `r`.
+   - A directory's diff equals the concatenation of its files' diffs as each is shown alone, for a mix of
+     modified, deleted, untracked, renamed-in, partly staged, binary and no-newline files.
+   - `space` on a directory with an unstaged file leaves `git ls-files --stage` as `git add -A` of every file
+     under it; with none, as `git reset` of every file under it. It touches no index entry but theirs and
+     their rename sources (not `src/uix` beside `src/ui`, nor the source of a rename out of the directory),
+     and changes nothing when one is conflicted.
+   - `` ` `` toggles the list between tree and flat, keeping the selected file.
+11. Files list, by tests against temp repos with real `git`, then walked through live:
+   - Unstaged, staged, partly staged (`MM`), untracked, conflicted, staged-rename and `git rm --cached`
+     files each show one row with the code and colours above; staging a file in full turns its name green.
+   - `space` stages a staged rename that was edited again, and unstaging a file `src/p` leaves a staged
+     rename of `HEAD`'s `src/p/q` staged.
+   - A partly staged file's diff shows its unstaged then its staged section, each equal to that side's diff
+     alone; j/k cross from the last unstaged hunk to the first staged one.
+   - `space` on a partly staged file leaves the index as `git add -A <path>`; `space` again leaves it as
+     `git reset -q <path>`.
+   - Returning from nvim with the cursor in a staged-only hunk of a partly staged file selects that hunk.
 
 ## Decisions (2026-11-14)
 
@@ -437,6 +551,12 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
 - 2026-11-17, log pane: a third left-column list in the Tab cycle; `HEAD` only, paged; Enter lists the
   commit's files (lazygit-style) rather than stacking every file's diff; `e` opens the worktree file at the
   hunk's line in the commit.
+- 2026-11-17, file tree: lazygit-style tree in both status lists, single-child chains folded, Enter collapses,
+  `space` stages a directory, a directory's diff shows every file under it, `` ` `` toggles tree and flat.
+- 2026-11-17, files list: Unstaged and Staged merge into one Files list (lazygit's two-character code, name
+  green once fully staged); a partly staged file's diff stacks unstaged then staged; `space` stages in full
+  when anything is unstaged, else unstages; done before the directory diff and directory staging, which
+  then build on it.
 
 ## Open Questions
 
@@ -452,3 +572,8 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
    should the pair become Ctrl-g alone?
 4. Terminal pane: the 16ms poll wakes gzy about 60 times a second while idle. Acceptable, or should the
    tick slow down when nothing has happened for a while?
+5. File tree: answered. A directory's diff reads every untracked file under it, one git process each.
+   Measured (release build, Apple silicon, git 2.56, serial): 300 untracked one-line files take about 2.7s,
+   during which gzy does not respond to keys; 300 modified files of 300 changed lines each take about 140ms.
+   Decided: read an untracked file's diff only once its header scrolls into view (T38).
+6. Files list: answered. The left column splits two thirds Files, one third Log.

@@ -14,6 +14,7 @@ use crate::app::{App, Pane};
 
 impl App {
     /// Also resizes the shell to the pane, so it lays out for the space it is shown in.
+    #[tracing::instrument(skip_all)]
     pub(super) fn render_terminal(&mut self, frame: &mut Frame, area: Rect) {
         let border = match self.pane {
             Pane::Terminal(_) => Style::new().cyan(),

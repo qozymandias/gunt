@@ -43,6 +43,7 @@ impl Shell {
         command
     }
 
+    #[tracing::instrument(name = "shell_spawn", skip_all)]
     pub(crate) fn spawn(mut command: CommandBuilder, size: Size) -> rootcause::Result<Self> {
         command.env("TERM", "xterm-256color");
         let size = Self::fit(size);

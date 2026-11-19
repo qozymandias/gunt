@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 97df3bcfae866b131f8457ae6f579667a1b5c62d6d68e6b4699f51585b4d0935 # shrinks to case = Case { path: "f.txt", lines: [Membership { head: true, index: true, worktree: true }, Membership { head: true, index: true, worktree: true }, Membership { head: true, index: true, worktree: true }, Membership { head: true, index: true, worktree: true }, Membership { head: true, index: true, worktree: true }, Membership { head: true, index: true, worktree: true }, Membership { head: false, index: false, worktree: false }, Membership { head: true, index: true, worktree: true }, Membership { head: false, index: true, worktree: false }, Membership { head: true, index: true, worktree: true }, Membership { head: true, index: true, worktree: true }, Membership { head: true, index: true, worktree: true }], head: Version { exists: true, final_newline: false }, index: Version { exists: true, final_newline: false }, worktree: Version { exists: false, final_newline: false }, crlf: false, side: Unstaged, picks: [true, false, false, false, false, false, false, false] }

@@ -2,12 +2,12 @@
 source: src/ui/mod.rs
 expression: terminal.backend()
 ---
-"┌ Unstaged (0) ─────────┐┌ Staged: new.txt ────────────────────────────┐"
-"│                       ││renamed from old.txt                         │"
+"┌ Files (1) ────────────┐┌ Staged: new.txt ────────────────────────────┐"
+"│> R  old.txt -> new.txt││renamed from old.txt                         │"
 "│                       ││@@ -1,6 +1,6 @@                              │"
-"└───────────────────────┘│ one                                         │"
-"┌ Staged (1) ───────────┐│ two                                         │"
-"│> R  old.txt -> new.txt││ three                                       │"
+"│                       ││ one                                         │"
+"│                       ││ two                                         │"
+"│                       ││ three                                       │"
 "└───────────────────────┘│-four                                        │"
 "┌ Log ──────────────────┐│+FOUR                                        │"
 "│  e885ce8 test         ││ five                                        │"
@@ -18,4 +18,4 @@ expression: terminal.backend()
 "│                                                                      │"
 "│                                                                      │"
 "└──────────────────────────────────────────────────────────────────────┘"
-"j/k move  enter hunks  e edit  space stage  tab pane  ^d/^u scroll  r re"
+"j/k move  enter hunks/fold  e edit  space stage  ` tree  tab pane  ^d/^u"
