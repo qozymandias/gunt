@@ -299,7 +299,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        app::{Pane, Section},
+        app::{Pane, Section, Select},
         nvim::Place,
         test_support::TempRepo,
     };
@@ -547,7 +547,7 @@ mod tests {
         let back = app.hunk;
         press(&mut app, KeyCode::Esc);
 
-        assert_eq!((first, last, back), ((Pane::Diff, 0), 1, 0));
+        assert_eq!((first, last, back), ((Pane::Diff(Select::Hunks), 0), 1, 0));
         assert_eq!(
             (app.pane, app.selected().map(|entry| entry.path.clone())),
             (Pane::Files, Some("f.txt".into()))

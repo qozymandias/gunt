@@ -38,12 +38,13 @@ impl DiffJob {
     #[tracing::instrument(skip_all)]
     fn run(self, repo: &Repo) -> Diff {
         match self {
-            Self::File(file) => Diff::File(
-                Self::sections(repo, &file.path, slice::from_ref(&file))
+            Self::File(file) => Diff::File {
+                sections: Self::sections(repo, &file.path, slice::from_ref(&file))
                     .into_iter()
                     .flatten()
                     .collect(),
-            ),
+                path: Some(file.path),
+            },
             Self::Dir { path, files } => {
                 let sections = Self::sections(repo, &path, &files);
                 Diff::Dir {
@@ -55,10 +56,10 @@ impl DiffJob {
                 base,
                 commit,
                 entry,
-            } => Diff::File(vec![Section::new(
-                None,
-                repo.commit_diff(&base, &commit, &entry),
-            )]),
+            } => Diff::File {
+                path: None,
+                sections: vec![Section::new(None, repo.commit_diff(&base, &commit, &entry))],
+            },
         }
     }
 
@@ -177,9 +178,12 @@ impl DiffLoader {
 
     /// Shown in place of a diff once the worker has stopped, which only a panic in it does.
     fn stopped() -> Diff {
-        Diff::File(vec![Section {
-            side: None,
-            diff: Err("the diff reader stopped; restart gzy to read diffs".to_owned()),
-        }])
+        Diff::File {
+            path: None,
+            sections: vec![Section {
+                side: None,
+                diff: Err("the diff reader stopped; restart gzy to read diffs".to_owned()),
+            }],
+        }
     }
 }

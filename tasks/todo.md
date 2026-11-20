@@ -279,6 +279,8 @@ the title.
       files gets separate cache entries
 - [ ] Unset colours resolve against `Normal`, and `reverse` swaps the resolved colours, as nvim draws them
       (spans currently leave both to the terminal's defaults)
+- [ ] Composes with T15's line selection: the shaded range and reversed cursor line stay distinguishable
+      over the DiffAdd/DiffDelete overlay
 
 **Verification:**
 - [ ] `cargo test ui::diff_view` (snapshots), manual check against nvim with 3 colourschemes
@@ -317,14 +319,17 @@ the title.
 `space` applies it. Uses T14 only.
 
 **Acceptance criteria:**
-- [ ] Hunk and line staging in both panes, selection preserved sensibly after refresh
-- [ ] Line staging refused on binary/mode-only entries with the T14 message
+- [x] Hunk and line staging in both panes, selection preserved sensibly after refresh (the hunk index is
+      kept, clamped; a reload returns line mode to hunk mode)
+- [x] Line staging refused on binary/mode-only entries with the T14 message (such entries have no hunks to
+      select, so the reachable refusal, a rename, is tested)
 
 **Verification:**
-- [ ] `cargo test ui::` (snapshots), manual story 3
+- [x] `cargo test app::` and `cargo test ui::` (snapshots)
+- [ ] Manual story 3
 
-**Dependencies:** T13, T14
-**Files likely touched:** `src/ui/diff_view.rs`, `src/app.rs`
+**Dependencies:** T13, T14 (T13 waived: built before it by choice; T13 fits around the selection style)
+**Files touched:** `src/ui/diff_view.rs`, `src/ui/mod.rs`, `src/app.rs`
 **Estimated scope:** S
 
 ## Checkpoint 3
@@ -821,6 +826,25 @@ waits for the newest diff first. The pane says when its diff is still loading.
 **Dependencies:** T40
 **Files likely touched:** `src/app.rs`, `src/switch.rs`, `src/ui/diff_view.rs`, `src/git/mod.rs`
 **Estimated scope:** M
+
+### T43: Terminal pane scrollback
+
+**Description:** The terminal pane kept no history, so output that scrolled off was lost. It now keeps 2,000
+rows; with the pane focused, `^u`/`^d` move half a pane through them, and the title shows how far up the view
+is. Typing, or entering input mode, returns to the bottom. Keyboard only: capturing the mouse for the wheel
+would take native text selection away.
+
+**Acceptance criteria:**
+- [x] `^u`/`^d` on the focused terminal scroll its history, not the diff, stopping at either end
+- [x] The title shows `[<n> up]` while scrolled
+- [x] Entering input mode or sending a key returns the view to the bottom
+
+**Verification:**
+- [x] `cargo test terminal`, clippy; tests seen failing first, the snap-to-bottom ones by mutation
+
+**Dependencies:** T20
+**Files touched:** `src/terminal.rs`, `src/app.rs`, `src/ui/mod.rs`, `src/ui/terminal_view.rs`
+**Estimated scope:** S
 
 ### T16: Latency harness and switch timing log
 

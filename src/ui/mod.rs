@@ -14,7 +14,7 @@ use ratatui::{
     text::Line,
 };
 
-use crate::app::{App, Focus, Keys, Pane};
+use crate::app::{App, Focus, Keys, Pane, Select};
 
 impl App {
     fn hints(&self) -> &'static str {
@@ -26,8 +26,15 @@ impl App {
                 "j/k move  enter hunks  e edit  esc log  tab pane  ^d/^u scroll  r refresh  q quit"
             }
             (Pane::Files, Focus::Log) => "j/k move  enter files  tab pane  r refresh  q quit",
-            (Pane::Diff, _) => "j/k hunk  e edit  esc files  ^d/^u scroll  r refresh  q quit",
-            (Pane::Terminal(Keys::Gzy), _) => "enter type  e edit  tab pane  r refresh  q quit",
+            (Pane::Diff(Select::Hunks), _) => {
+                "j/k hunk  v lines  space stage  e edit  esc files  ^d/^u scroll  r refresh  q quit"
+            }
+            (Pane::Diff(Select::Lines { .. }), _) => {
+                "j/k line  v anchor  space stage  esc hunks  e edit  ^d/^u scroll  r refresh  q quit"
+            }
+            (Pane::Terminal(Keys::Gzy), _) => {
+                "enter type  ^d/^u scroll  e edit  tab pane  r refresh  q quit"
+            }
             (Pane::Terminal(Keys::Shell | Keys::ShellHoldingEsc(_)), _) => {
                 "TERMINAL - Esc Esc to leave"
             }
@@ -128,7 +135,7 @@ mod tests {
         backend::TestBackend,
         crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
         layout::Rect,
-        style::Color,
+        style::{Color, Modifier},
     };
 
     use super::*;
@@ -238,6 +245,68 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The mark of the first cell of `needle` on screen: `>` reversed, `s` on dark grey, `.` neither.
+    fn mark_of(terminal: &Terminal<TestBackend>, needle: &str) -> char {
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        let (x, y) = area
+            .rows()
+            .find_map(|row| {
+                let text = row
+                    .columns()
+                    .map(|at| buffer[(at.x, at.y)].symbol())
+                    .collect::<String>();
+                let column = text[..text.find(needle)?].chars().count();
+                Some((row.x + u16::try_from(column).unwrap(), row.y))
+            })
+            .unwrap_or_else(|| panic!("{needle} is not on screen"));
+        let cell = &buffer[(x, y)];
+        match (cell.modifier.contains(Modifier::REVERSED), cell.bg) {
+            (true, _) => '>',
+            (false, Color::DarkGray) => 's',
+            _ => '.',
+        }
+    }
+
+    #[test]
+    fn a_line_selection_shades_its_range_and_reverses_the_cursor_line() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "keep\na\nb\nc\n");
+        repo.commit_all();
+        repo.write("f.txt", "keep\nA\nB\nC\n");
+        let mut app = repo.app();
+        [KeyCode::Enter, KeyCode::Char('v'), KeyCode::Char('j')]
+            .into_iter()
+            .for_each(|code| {
+                app.handle(KeyEvent::from(code));
+            });
+
+        let terminal = draw(&mut app, 72, 17);
+
+        let marks = [" keep", "-a", "-b", "-c", "+A"].map(|needle| mark_of(&terminal, needle));
+        assert_eq!(marks, ['.', 's', '>', '.', '.']);
+    }
+
+    #[test]
+    fn a_shorter_diff_pane_scrolls_to_keep_the_line_cursor_in_view() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        repo.commit_all();
+        let added = (1..=30).map(|n| format!("l{n}\n")).collect::<String>();
+        repo.write("f.txt", format!("x\n{added}"));
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Enter));
+        app.handle(KeyEvent::from(KeyCode::Char('v')));
+        (0..11).for_each(|_| {
+            app.handle(KeyEvent::from(KeyCode::Char('j')));
+        });
+        draw(&mut app, 72, 60);
+
+        let terminal = draw(&mut app, 72, 12);
+
+        assert_eq!(mark_of(&terminal, "+l12"), '>');
     }
 
     #[test]
@@ -545,6 +614,45 @@ mod tests {
         shell.wait_for_screen("hello\nhello");
 
         insta::assert_snapshot!(draw(&mut app, 72, 15).backend());
+    }
+
+    #[test]
+    fn the_focused_terminal_scrolls_its_history_and_input_mode_returns_to_the_bottom() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::BackTab));
+        draw(&mut app, 72, 15);
+        let shell = app.shell.as_mut().unwrap();
+        (1..=5).for_each(|line| {
+            shell.write(format!("{line}\n").as_bytes()).unwrap();
+            shell.wait_for_screen(&format!("{line}\n{line}"));
+        });
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let title = |app: &mut App| {
+            draw(app, 72, 15)
+                .backend()
+                .to_string()
+                .lines()
+                .find(|line| line.contains("terminal"))
+                .map(|line| line.trim_matches(|c| c == '"' || c == ' ').to_owned())
+        };
+
+        app.handle(ctrl('u'));
+        app.handle(ctrl('u'));
+        let up = (app.shell.as_ref().unwrap().scrolled(), title(&mut app));
+        app.handle(ctrl('d'));
+        let down = app.shell.as_ref().unwrap().scrolled();
+        app.handle(KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(up.0, 2);
+        assert!(
+            up.1.as_deref()
+                .is_some_and(|line| line.contains(" terminal [2 up] ")),
+            "{up:?}"
+        );
+        assert_eq!(down, 1);
+        assert_eq!(app.shell.as_ref().unwrap().scrolled(), 0);
     }
 
     #[test]

@@ -79,7 +79,7 @@ all --> T17 CI --> T18 release walk-through
 
 ### Phase 5: Hunk and line staging
 - [x] T14: Patch generator and staging laws
-- [ ] T15: Hunk and line staging UI
+- [x] T15: Hunk and line staging UI (manual story 3 pending)
 
 ### Checkpoint 3
 - [ ] Laws pass at 256 cases; stories 2 and 3 pass manually
@@ -133,6 +133,7 @@ all --> T17 CI --> T18 release walk-through
 - [x] T40: A busy nvim delays a switch instead of failing it
 - [x] T41: nvim stalls in the trace, with the autocmds that ran in them
 - [x] T42: Diffs load in the background, dropping selections already left
+- [x] T43: Terminal pane scrollback
 
 ### Checkpoint: Complete
 - [ ] Every success criterion in `SPEC.md` met and recorded

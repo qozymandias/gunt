@@ -18,9 +18,13 @@ impl App {
     pub(super) fn render_terminal(&mut self, frame: &mut Frame, area: Rect) {
         let border = match self.pane {
             Pane::Terminal(_) => Style::new().cyan(),
-            Pane::Files | Pane::Diff => Style::new(),
+            Pane::Files | Pane::Diff(_) => Style::new(),
         };
-        let block = Block::bordered().title(" terminal ").border_style(border);
+        let title = match &self.shell {
+            Ok(shell) if shell.scrolled() > 0 => format!(" terminal [{} up] ", shell.scrolled()),
+            _ => " terminal ".to_owned(),
+        };
+        let block = Block::bordered().title(title).border_style(border);
         self.shell_size = block.inner(area).as_size();
         match &mut self.shell {
             Ok(shell) => {

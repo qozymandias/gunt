@@ -18,6 +18,11 @@ use ratatui::{
 };
 use rootcause::prelude::*;
 
+use crate::app::Scroll;
+
+/// Rows of history kept above the screen; at 32 bytes a cell, about 13 MB at 200 columns.
+const SCROLLBACK: usize = 2_000;
+
 pub struct Shell {
     master: Box<dyn MasterPty + Send>,
     input: SyncSender<Vec<u8>>,
@@ -63,7 +68,7 @@ impl Shell {
             .into_rootcause()
             .context("writing to the shell's pty")?;
         let shared = Arc::new(Shared {
-            parser: Mutex::new(vt100::Parser::new(size.height, size.width, 0)),
+            parser: Mutex::new(vt100::Parser::new(size.height, size.width, SCROLLBACK)),
             output: AtomicBool::new(false),
             write_error: OnceLock::new(),
         });
@@ -166,8 +171,10 @@ impl Shell {
         self.shared.write_error.get().map(String::as_str)
     }
 
-    /// Types `key` into the shell as xterm would, in the cursor key mode the program on the pty last set.
+    /// Types `key` into the shell as xterm would, in the cursor key mode the program on the pty last set. Like a
+    /// terminal, typing returns a scrolled view to the bottom.
     pub fn send_key(&mut self, key: KeyEvent) -> rootcause::Result<()> {
+        self.scroll_to_bottom();
         let cursor = if self.parser().screen().application_cursor() {
             CursorKeys::Application
         } else {
@@ -197,6 +204,30 @@ impl Shell {
     /// The parsed terminal; hold it only while drawing, since the reader thread waits on it.
     pub fn parser(&self) -> MutexGuard<'_, vt100::Parser> {
         self.shared.parser()
+    }
+
+    /// Moves the view half a screen through the scrollback, stopping at either end. Only the main screen keeps
+    /// scrollback; a full-screen program's alternate screen has none to move through.
+    pub(crate) fn scroll(&self, scroll: Scroll) {
+        let mut parser = self.parser();
+        let screen = parser.screen_mut();
+        let half = usize::from(screen.size().0 / 2).max(1);
+        let rows = match scroll {
+            Scroll::Up => screen.scrollback() + half,
+            Scroll::Down => screen.scrollback().saturating_sub(half),
+        };
+        // vt100 clamps this to the rows it holds.
+        screen.set_scrollback(rows);
+    }
+
+    /// Returns the view to the live screen.
+    pub fn scroll_to_bottom(&self) {
+        self.parser().screen_mut().set_scrollback(0);
+    }
+
+    /// How many rows the view is above the live screen; 0 at the bottom.
+    pub fn scrolled(&self) -> usize {
+        self.parser().screen().scrollback()
     }
 
     /// Whether the shell has written anything since the last call.
@@ -497,6 +528,47 @@ mod tests {
         shell.resize(Size::new(50, 10)).unwrap();
         shell.write(b"stty size\n").unwrap();
         shell.wait_for_screen("10 50");
+    }
+
+    /// 30 numbered rows on a 6-row screen, then a program that writes nothing more.
+    fn scrolled_off() -> Shell {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "for i in $(seq 1 30); do echo row-$i; done; printf end; sleep 30",
+        ]);
+        let shell = Shell::spawn(command, Size::new(80, 6)).unwrap();
+        shell.wait_for_screen("end");
+        shell
+    }
+
+    #[test]
+    fn scrolling_moves_half_a_screen_and_stops_at_either_end() {
+        let shell = scrolled_off();
+
+        shell.scroll(Scroll::Up);
+        let one_step = shell.scrolled();
+        (0..100).for_each(|_| shell.scroll(Scroll::Up));
+        let top = (shell.scrolled(), shell.parser().screen().contents());
+        shell.scroll(Scroll::Up);
+        let past_top = shell.scrolled();
+        (0..100).for_each(|_| shell.scroll(Scroll::Down));
+
+        assert_eq!(one_step, 3);
+        assert_eq!(top.0, 25);
+        assert!(top.1.starts_with("row-1\n"), "{}", top.1);
+        assert_eq!(past_top, 25);
+        assert_eq!(shell.scrolled(), 0);
+    }
+
+    #[test]
+    fn typing_returns_the_view_to_the_bottom() {
+        let mut shell = scrolled_off();
+        shell.scroll(Scroll::Up);
+
+        shell.send_key(KeyEvent::from(KeyCode::Char('x'))).unwrap();
+
+        assert_eq!(shell.scrolled(), 0);
     }
 
     #[test]

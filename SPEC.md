@@ -198,7 +198,13 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   shows `no shell: <reason> - Enter to retry`. gzy itself keeps running.
 - Quit: gzy kills the shell and reaps it. On panic or a signal, the closing pty master hangs the shell up.
   Checked live on macOS: after `kill -9` of gzy, neither the shell nor a `sleep 300` running in it survive.
-- Not doing in this slice: scrollback viewing, mouse, bracketed paste (a paste arrives as keystrokes), a
+- Scrollback: the screen keeps 2,000 rows of history. With the terminal focused (not in input mode), `^u`/`^d`
+  move the view half the pane's height up or down through it, stopping at either end, and the title shows
+  `terminal [<n> up]` while the view is off the bottom. Output arriving while scrolled leaves the view where
+  it is. Entering input mode, or any key sent to the shell, returns it to the bottom. A full-screen program's
+  alternate screen keeps no history, so there is nothing to scroll while one runs. No mouse wheel: capturing
+  the mouse would take native text selection away from the whole gzy screen.
+- Not doing in this slice: mouse, bracketed paste (a paste arrives as keystrokes), a
   prompt on quit when a job is still running in the shell.
 
 **Log pane**
@@ -251,6 +257,18 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   `Staged: <path>`. A file changed on both is titled `Unstaged + Staged: <path>` and stacks two sections,
   each opened by a header row (`unstaged`, `staged`): its unstaged diff, then its staged diff, each read,
   highlighted and failing exactly as alone. j/k walk the hunks of both sections in order; `^d`/`^u` scroll.
+- Hunk and line staging, in the focused diff pane: `space` stages the selected hunk of the unstaged section,
+  or unstages one of the staged section; the cursor then stays at the same hunk index, clamped. `v` enters
+  line mode with an anchor at the hunk's first changed line: j/k move a line cursor through the section,
+  across its hunks but never into the other section, and the range from anchor to cursor is shaded, the
+  cursor line reversed; `^d`/`^u` move the cursor half a page with the view, and the view always keeps the
+  cursor in sight, a resize included. `v` in line mode drops the anchor (or sets it at the cursor), so the
+  cursor line alone is the selection; `space` stages or unstages the selected changed lines, then returns to
+  hunk mode. Esc leaves line mode, then the diff. A commit's diff is refused (`a commit's diff cannot be
+  staged`), and entries T14 rejects are refused with its message. A reload (a refresh, the return from nvim)
+  returns the pane to hunk mode, since a line selection may not fit the new diff. `space` while a newer diff
+  is loading waits for it, and stages nothing, saying `the diff changed; select again`, when it dropped the
+  line selection or the selected hunk is no longer the same hunk of the same file on the same side.
 - Diffs are read on a worker thread, so moving through a list never waits on git. Until the selected row's
   diff is read, the pane keeps the last diff, titled `Diff (loading)`. The worker skips requests already
   superseded, and a diff for a row already left is never shown. Keys that act on the hunks (Enter, the hunk

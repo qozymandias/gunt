@@ -1,6 +1,6 @@
 //! The selected file's or directory's diff, as plain coloured text.
 
-use std::{iter, os::unix::ffi::OsStrExt};
+use std::{iter, ops::RangeInclusive, os::unix::ffi::OsStrExt};
 
 use ratatui::{
     Frame,
@@ -12,7 +12,7 @@ use ratatui::{
 
 use super::sanitise;
 use crate::{
-    app::{App, Diff, Focus, Pane, Section},
+    app::{App, Diff, Focus, Pane, Section, Select},
     git::{
         diff::{Content, DiffLine, FileDiff, Hunk, LineKind, Newline, Side},
         status::{Change, Entry},
@@ -24,20 +24,31 @@ impl App {
     pub(super) fn render_diff(&mut self, frame: &mut Frame, area: Rect) {
         let title = self.diff_title();
         let (border, selected) = match self.pane {
-            Pane::Diff => (Style::new().cyan(), Style::new().cyan().reversed()),
+            Pane::Diff(_) => (Style::new().cyan(), Style::new().cyan().reversed()),
             Pane::Files | Pane::Terminal(_) => (Style::new(), Style::new().cyan().bold()),
         };
+        let lines = match self.pane {
+            Pane::Diff(select @ Select::Lines { line, .. }) => {
+                Some((select.range(self.hunk), (self.hunk, line)))
+            }
+            _ => None,
+        };
         let rows = match &self.diff {
-            Diff::File(sections) => sections
+            Diff::File { sections, .. } => sections
                 .iter()
                 .scan(0, |first, section| {
-                    let local = self.hunk.checked_sub(*first);
+                    let start = *first;
+                    let local = self.hunk.checked_sub(start);
                     *first += section.hunks().len();
+                    let marks = lines
+                        .as_ref()
+                        .filter(|_| (start..*first).contains(&self.hunk))
+                        .map(|(range, cursor)| Marks::new(range, *cursor, start));
                     Some(
                         section
                             .lead(self.entry_of(section), sections.len())
                             .into_iter()
-                            .chain(section.body(local, selected)),
+                            .chain(section.body(local, selected, marks.as_ref())),
                     )
                 })
                 .flatten()
@@ -56,7 +67,7 @@ impl App {
                         section
                             .lead(entry, sections.len())
                             .into_iter()
-                            .chain(section.body(None, selected))
+                            .chain(section.body(None, selected, None))
                     });
                     iter::once(Line::from(header)).chain(diffs)
                 })
@@ -65,6 +76,8 @@ impl App {
         let block = Block::bordered().title(title).border_style(border);
         self.diff_height = usize::from(block.inner(area).height);
         self.diff_rows = rows.len();
+        // A shorter pane, on resize, can leave the line cursor below the view.
+        self.scroll_to_line();
         // The diff may have shrunk since the last scroll, on refresh or resize.
         self.diff_scroll = self
             .diff_scroll
@@ -93,7 +106,7 @@ impl App {
                 let path = sanitise(path.as_os_str().as_bytes());
                 return format!(" {path}/ ({} {noun}) ", files.len());
             }
-            Diff::File(sections) => sections,
+            Diff::File { sections, .. } => sections,
         };
         let label = match self.focus {
             Focus::Files => Some(
@@ -120,8 +133,30 @@ impl App {
 
     /// Scrolls the diff so the selected hunk's header is the top row; drawing clamps it to the last page.
     pub(crate) fn scroll_to_hunk(&mut self) {
+        if let Some(row) = self.hunk_top() {
+            self.diff_scroll = row;
+        }
+    }
+
+    /// Scrolls the diff the least that brings the line cursor's row into view.
+    pub(crate) fn scroll_to_line(&mut self) {
+        let Pane::Diff(Select::Lines { line, .. }) = self.pane else {
+            return;
+        };
+        let row = self.hunks().nth(self.hunk).zip(self.hunk_top());
+        let Some(row) = row.map(|(hunk, top)| top + hunk.line_row(line)) else {
+            return;
+        };
+        let height = self.diff_height.max(1);
+        self.diff_scroll = self
+            .diff_scroll
+            .clamp((row + 1).saturating_sub(height), row);
+    }
+
+    /// The row of the selected hunk's header among the diff's rows.
+    fn hunk_top(&self) -> Option<usize> {
         let sections = self.sections();
-        let row = sections
+        sections
             .iter()
             .scan((0, 0), |(first, above), section| {
                 let count = section.hunks().len();
@@ -133,14 +168,11 @@ impl App {
                     _ => None,
                 };
                 *first += count;
-                *above += lead + section.body(None, Style::new()).len();
+                *above += lead + section.body(None, Style::new(), None).len();
                 Some(row)
             })
             .flatten()
-            .next();
-        if let Some(row) = row {
-            self.diff_scroll = row;
-        }
+            .next()
     }
 
     /// The entry a section diffs: the selected file's on its side, or the open commit's selected file.
@@ -174,21 +206,58 @@ impl Section {
         header.into_iter().chain(origin).collect()
     }
 
-    /// The diff as rows with the header of its hunk `selected` drawn in `highlight`, or why it failed.
-    fn body(&self, selected: Option<usize>, highlight: Style) -> Vec<Line<'static>> {
+    /// The diff as rows with the header of its hunk `selected` drawn in `highlight` and a line selection's
+    /// `marks`, or why it failed.
+    fn body(
+        &self,
+        selected: Option<usize>,
+        highlight: Style,
+        marks: Option<&Marks>,
+    ) -> Vec<Line<'static>> {
         match &self.diff {
             Err(message) => message
                 .lines()
                 .map(|line| Line::styled(sanitise(line.as_bytes()), Style::new().red()))
                 .collect(),
-            Ok(diff) => diff.rows(selected, highlight),
+            Ok(diff) => diff.rows(selected, highlight, marks),
+        }
+    }
+}
+
+/// A line selection as one section draws it, in hunk and line positions within the section.
+struct Marks {
+    range: RangeInclusive<(usize, usize)>,
+    cursor: (usize, usize),
+}
+
+impl Marks {
+    /// `range` and `cursor`, positioned across the file's sections, for the section whose first hunk is `start`.
+    fn new(range: &RangeInclusive<(usize, usize)>, cursor: (usize, usize), start: usize) -> Self {
+        let local = |(hunk, line): (usize, usize)| (hunk.saturating_sub(start), line);
+        Self {
+            range: local(*range.start())..=local(*range.end()),
+            cursor: local(cursor),
+        }
+    }
+
+    /// How the line at `at` is marked: reversed under the cursor, shaded elsewhere in the range.
+    fn style(&self, at: (usize, usize)) -> Style {
+        match (at == self.cursor, self.range.contains(&at)) {
+            (true, _) => Style::new().reversed(),
+            (false, true) => Style::new().on_dark_gray(),
+            (false, false) => Style::new(),
         }
     }
 }
 
 impl FileDiff {
-    /// The diff as rows, with hunk `selected`'s header drawn in `highlight`.
-    fn rows(&self, selected: Option<usize>, highlight: Style) -> Vec<Line<'static>> {
+    /// The diff as rows, with hunk `selected`'s header drawn in `highlight` and a line selection's `marks`.
+    fn rows(
+        &self,
+        selected: Option<usize>,
+        highlight: Style,
+        marks: Option<&Marks>,
+    ) -> Vec<Line<'static>> {
         let dim = Style::new().dark_gray();
         let mode = self.mode.iter().map(|mode| {
             Line::styled(
@@ -210,7 +279,16 @@ impl FileDiff {
                         false => Style::new().cyan(),
                     };
                     let header = Line::styled(hunk.header(), style);
-                    iter::once(header).chain(hunk.lines().iter().flat_map(DiffLine::rows))
+                    let lines =
+                        hunk.lines()
+                            .iter()
+                            .enumerate()
+                            .flat_map(move |(line, diff_line)| {
+                                diff_line.rows(
+                                    marks.map_or(Style::new(), |marks| marks.style((index, line))),
+                                )
+                            });
+                    iter::once(header).chain(lines)
                 })
                 .collect(),
         };
@@ -227,15 +305,24 @@ impl FileDiff {
 impl Hunk {
     /// Rows `FileDiff::rows` draws for this hunk: its header, its lines and their missing-newline markers.
     fn row_count(&self) -> usize {
-        let lines = self.lines().iter();
-        1 + lines
-            .map(|line| 1 + usize::from(line.newline == Newline::Missing))
-            .sum::<usize>()
+        self.line_row(self.lines().len())
+    }
+
+    /// The row of line `index` among the rows `FileDiff::rows` draws for this hunk, counting from its header.
+    fn line_row(&self, index: usize) -> usize {
+        let above = self.lines().iter().take(index).map(DiffLine::row_count);
+        1 + above.sum::<usize>()
     }
 }
 
 impl DiffLine {
-    fn rows(&self) -> impl Iterator<Item = Line<'static>> {
+    /// Rows `rows` draws for it: the line, and its missing-newline marker.
+    fn row_count(&self) -> usize {
+        1 + usize::from(self.newline == Newline::Missing)
+    }
+
+    /// The line, its own style patched with `mark`, then its missing-newline marker.
+    fn rows(&self, mark: Style) -> impl Iterator<Item = Line<'static>> {
         let (prefix, style) = match self.kind {
             LineKind::Context => (' ', Style::new()),
             LineKind::Added => ('+', Style::new().green()),
@@ -243,7 +330,7 @@ impl DiffLine {
         };
         // A CRLF file would otherwise show a replacement character at the end of every line.
         let content = self.content.strip_suffix(b"\r").unwrap_or(&self.content);
-        let text = Line::styled(format!("{prefix}{}", sanitise(content)), style);
+        let text = Line::styled(format!("{prefix}{}", sanitise(content)), style.patch(mark));
         let marker = (self.newline == Newline::Missing)
             .then(|| Line::styled("\\ No newline at end of file", Style::new().dark_gray()));
         iter::once(text).chain(marker)

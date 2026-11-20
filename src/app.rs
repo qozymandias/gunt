@@ -2,7 +2,8 @@
 
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -13,13 +14,15 @@ use ratatui::{
     layout::Size,
     widgets::ListState,
 };
+use rootcause::prelude::*;
 
 use crate::{
     diff_load::{DiffJob, DiffLoader},
     git::{
         IndexWrite, Repo,
-        diff::{FileDiff, Hunk, Side},
+        diff::{DiffLine, FileDiff, Hunk, LineKind, Side},
         log::{Changes, Commit, History},
+        patch::Selection,
         status::{Entry, File, Status},
     },
     nvim::{Edit, LspClient, Server},
@@ -145,12 +148,45 @@ impl CommitFiles {
 pub(crate) enum Diff {
     /// The selected file's diff, a section per side it changed on, or the open commit's selected file's; empty
     /// when nothing is selected.
-    File(Vec<Section>),
+    File {
+        /// The worktree file whose sections these are; `None` for a commit's file, or none.
+        path: Option<PathBuf>,
+        sections: Vec<Section>,
+    },
     /// Each file under the selected directory, collapsed ones too, in tree order, with its sections.
     Dir {
         path: PathBuf,
         files: Vec<(File, Vec<Section>)>,
     },
+}
+
+impl Diff {
+    pub(crate) fn empty() -> Self {
+        Diff::File {
+            path: None,
+            sections: vec![],
+        }
+    }
+
+    /// The selected file's sections; none for a directory, whose diff has no hunk keys.
+    fn sections(&self) -> &[Section] {
+        match self {
+            Diff::File { sections, .. } => sections,
+            Diff::Dir { .. } => &[],
+        }
+    }
+
+    /// What `space` at hunk index `hunk` stages: the hunk, its section's side, and the worktree file's path.
+    fn target(&self, hunk: usize) -> Option<(Option<&Path>, Option<Side>, &Hunk)> {
+        let path = match self {
+            Diff::File { path, .. } => path.as_deref(),
+            Diff::Dir { .. } => None,
+        };
+        self.sections()
+            .iter()
+            .flat_map(|section| section.hunks().iter().map(|at| (path, section.side, at)))
+            .nth(hunk)
+    }
 }
 
 /// One side's diff of the selected file, or why it could not be shown.
@@ -176,13 +212,52 @@ impl Section {
             Err(_) => &[],
         }
     }
+
+    /// Each of its lines with its position: its hunk's index across the file's sections, given that this section's
+    /// first hunk is `start`, and its index within that hunk.
+    fn positioned(&self, start: usize) -> impl Iterator<Item = ((usize, usize), &DiffLine)> {
+        self.hunks()
+            .iter()
+            .enumerate()
+            .flat_map(move |(local, hunk)| {
+                let lines = hunk.lines().iter().enumerate();
+                lines.map(move |(line, diff_line)| ((start + local, line), diff_line))
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pane {
     Files,
-    Diff,
+    Diff(Select),
     Terminal(Keys),
+}
+
+/// What `j`/`k` move over in the diff pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Select {
+    Hunks,
+    /// A cursor on line `line` of the selected hunk, and once `v` anchors a range, its other end as a hunk index
+    /// across the file's sections and a line index within that hunk. Both ends stay in one section.
+    Lines {
+        line: usize,
+        anchor: Option<(usize, usize)>,
+    },
+}
+
+impl Select {
+    /// The lines it covers while hunk `hunk` is selected, as hunk and line positions: the whole hunk, or the line
+    /// cursor alone, or the range from the cursor to the anchor.
+    pub(crate) fn range(self, hunk: usize) -> RangeInclusive<(usize, usize)> {
+        match self {
+            Self::Hunks => (hunk, 0)..=(hunk, usize::MAX),
+            Self::Lines { line, anchor } => {
+                let cursor = (hunk, line);
+                let anchor = anchor.unwrap_or(cursor);
+                cursor.min(anchor)..=cursor.max(anchor)
+            }
+        }
+    }
 }
 
 /// Who gets the keys while the terminal pane is focused.
@@ -244,7 +319,7 @@ impl App {
                 height: 0,
                 files: None,
             },
-            diff: Diff::File(vec![]),
+            diff: Diff::empty(),
             diff_load,
             diff_scroll: 0,
             diff_height: 0,
@@ -329,6 +404,8 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match (self.pane, key.code) {
             (_, KeyCode::Char('c')) if ctrl => return self.quit(None),
+            (Pane::Terminal(_), KeyCode::Char('d')) if ctrl => self.scroll_shell(Scroll::Down),
+            (Pane::Terminal(_), KeyCode::Char('u')) if ctrl => self.scroll_shell(Scroll::Up),
             (_, KeyCode::Char('d')) if ctrl => self.scroll_diff(Scroll::Down),
             (_, KeyCode::Char('u')) if ctrl => self.scroll_diff(Scroll::Up),
             (_, KeyCode::Char('q')) => return self.quit(None),
@@ -342,9 +419,20 @@ impl App {
             (Pane::Files, KeyCode::Esc) if self.focus == Focus::Log => self.close_commit(),
             (Pane::Files, KeyCode::Char(' ')) => self.toggle_stage(),
             (Pane::Files, KeyCode::Char('`')) if self.focus != Focus::Log => self.toggle_view(),
-            (Pane::Diff, KeyCode::Char('j') | KeyCode::Down) => self.move_hunk(1),
-            (Pane::Diff, KeyCode::Char('k') | KeyCode::Up) => self.move_hunk(-1),
-            (Pane::Diff, KeyCode::Esc) => self.pane = Pane::Files,
+            (Pane::Diff(Select::Hunks), KeyCode::Char('j') | KeyCode::Down) => self.move_hunk(1),
+            (Pane::Diff(Select::Hunks), KeyCode::Char('k') | KeyCode::Up) => self.move_hunk(-1),
+            (Pane::Diff(Select::Lines { .. }), KeyCode::Char('j') | KeyCode::Down) => {
+                self.move_line(1);
+            }
+            (Pane::Diff(Select::Lines { .. }), KeyCode::Char('k') | KeyCode::Up) => {
+                self.move_line(-1);
+            }
+            (Pane::Diff(Select::Hunks), KeyCode::Esc) => self.pane = Pane::Files,
+            (Pane::Diff(Select::Lines { .. }), KeyCode::Esc) => {
+                self.pane = Pane::Diff(Select::Hunks);
+            }
+            (Pane::Diff(_), KeyCode::Char('v')) => self.select_lines(),
+            (Pane::Diff(_), KeyCode::Char(' ')) => self.stage_selection(),
             (Pane::Terminal(_), KeyCode::Enter) => self.type_in_shell(),
             _ => {}
         }
@@ -367,8 +455,15 @@ impl App {
         if self.shell.is_err() {
             self.shell = Self::spawn_shell(&self.shell_command, self.shell_size);
         }
-        if self.shell.is_ok() {
+        if let Ok(shell) = &self.shell {
+            shell.scroll_to_bottom();
             self.pane = Pane::Terminal(Keys::Shell);
+        }
+    }
+
+    fn scroll_shell(&self, scroll: Scroll) {
+        if let Ok(shell) = &self.shell {
+            shell.scroll(scroll);
         }
     }
 
@@ -722,10 +817,7 @@ impl App {
 
     /// The selected file's sections; none for a directory, whose diff has no hunk keys.
     pub(crate) fn sections(&self) -> &[Section] {
-        match &self.diff {
-            Diff::File(sections) => sections,
-            Diff::Dir { .. } => &[],
-        }
+        self.diff.sections()
     }
 
     /// Shows the pending diff once read; whether it was, so needs drawing.
@@ -736,17 +828,15 @@ impl App {
             .is_some()
     }
 
-    /// Shows the pending diff, waiting for it, for keys that act on its hunks.
-    pub(crate) fn settle_diff(&mut self) {
-        if let Some(diff) = self.diff_load.settle() {
-            self.show_diff(diff);
-        }
+    /// Shows the pending diff, waiting for it, for keys that act on its hunks; the diff it replaced, if any.
+    pub(crate) fn settle_diff(&mut self) -> Option<Diff> {
+        self.diff_load.settle().map(|diff| self.show_diff(diff))
     }
 
     fn focus_diff(&mut self) {
         self.settle_diff();
         if self.hunks().next().is_some() {
-            self.pane = Pane::Diff;
+            self.pane = Pane::Diff(Select::Hunks);
             self.scroll_to_hunk();
         }
     }
@@ -758,6 +848,123 @@ impl App {
         self.scroll_to_hunk();
     }
 
+    /// `v`: starts a line selection anchored at the selected hunk's first changed line; in one, drops its anchor,
+    /// or anchors a new range at the cursor.
+    fn select_lines(&mut self) {
+        self.settle_diff();
+        let select = match self.pane {
+            Pane::Diff(Select::Hunks) => {
+                let first = self.hunks().nth(self.hunk).and_then(|hunk| {
+                    hunk.lines()
+                        .iter()
+                        .position(|line| line.kind != LineKind::Context)
+                });
+                let line = first.unwrap_or(0);
+                Select::Lines {
+                    line,
+                    anchor: Some((self.hunk, line)),
+                }
+            }
+            Pane::Diff(Select::Lines { line, anchor }) => Select::Lines {
+                line,
+                anchor: match anchor {
+                    Some(_) => None,
+                    None => Some((self.hunk, line)),
+                },
+            },
+            Pane::Files | Pane::Terminal(_) => return,
+        };
+        self.pane = Pane::Diff(select);
+        self.scroll_to_line();
+    }
+
+    /// Moves the line cursor `delta` lines, across hunks but not out of its section.
+    fn move_line(&mut self, delta: isize) {
+        self.settle_diff();
+        let Pane::Diff(Select::Lines { line, anchor }) = self.pane else {
+            return;
+        };
+        let Some((start, section)) = self.section_of(self.hunk) else {
+            return;
+        };
+        let positions = section
+            .positioned(start)
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>();
+        let Some(at) = positions.iter().position(|at| *at == (self.hunk, line)) else {
+            return;
+        };
+        let to = at.saturating_add_signed(delta).min(positions.len() - 1);
+        let (hunk, line) = positions[to];
+        self.hunk = hunk;
+        self.pane = Pane::Diff(Select::Lines { line, anchor });
+        self.scroll_to_line();
+    }
+
+    /// Each section of the selected file with the index of its first hunk across the file's sections.
+    fn section_starts(&self) -> impl Iterator<Item = (usize, &Section)> {
+        self.sections().iter().scan(0, |first, section| {
+            let start = *first;
+            *first += section.hunks().len();
+            Some((start, section))
+        })
+    }
+
+    /// The section of the selected file holding hunk `hunk`, with the index of its first hunk.
+    pub(crate) fn section_of(&self, hunk: usize) -> Option<(usize, &Section)> {
+        self.section_starts()
+            .find(|(start, section)| (*start..start + section.hunks().len()).contains(&hunk))
+    }
+
+    /// `space` in the diff pane: moves the line selection, else the selected hunk, to the other side, then
+    /// refreshes with the same hunk index selected. A failure shows in the status line and changes nothing.
+    #[tracing::instrument(skip_all)]
+    fn stage_selection(&mut self) {
+        let (Pane::Diff(before), hunk) = (self.pane, self.hunk) else {
+            return;
+        };
+        let replaced = self.settle_diff();
+        let Pane::Diff(select) = self.pane else {
+            return;
+        };
+        // The selection was made on the diff a newer one replaced: staging it unless it is the same one would
+        // stage lines the user never saw selected.
+        let moved = replaced.is_some_and(|shown| {
+            select != before || shown.target(hunk) != self.diff.target(self.hunk)
+        });
+        if moved {
+            self.message = Some("the diff changed; select again".to_owned());
+            return;
+        }
+        match self.apply_selection(select) {
+            Ok(()) => {
+                self.pane = Pane::Diff(Select::Hunks);
+                self.refresh_status(IndexWrite::Skip);
+            }
+            Err(report) => self.message = Some(report.format_current_context().to_string()),
+        }
+    }
+
+    /// Moves the changed lines `select` covers to the other side of the selected file.
+    fn apply_selection(&self, select: Select) -> rootcause::Result<()> {
+        let Some((start, section)) = self.section_of(self.hunk) else {
+            bail!("no hunk is selected");
+        };
+        let Some(side) = section.side else {
+            bail!("a commit's diff cannot be staged");
+        };
+        let (Ok(diff), Some(file)) = (&section.diff, self.selected()) else {
+            bail!("no file is selected");
+        };
+        let range = select.range(self.hunk);
+        let selection = section
+            .positioned(start)
+            .filter(|(at, line)| line.kind != LineKind::Context && range.contains(at))
+            .map(|((hunk, line), _)| (hunk - start, line))
+            .collect::<Selection>();
+        self.repo.apply_lines(file, side, diff, &selection)
+    }
+
     fn scroll_diff(&mut self, scroll: Scroll) {
         let half = (self.diff_height / 2).max(1);
         self.diff_scroll = match scroll {
@@ -766,6 +973,13 @@ impl App {
             }
             Scroll::Up => self.diff_scroll.saturating_sub(half),
         };
+        // Note: the cursor moves by lines, the view by rows; they differ only by a no-newline marker row.
+        if let Pane::Diff(Select::Lines { .. }) = self.pane {
+            self.move_line(match scroll {
+                Scroll::Down => half.cast_signed(),
+                Scroll::Up => -half.cast_signed(),
+            });
+        }
     }
 
     /// Stages the selected file in full when it has an unstaged change, else unstages it, then refreshes. A
@@ -902,7 +1116,7 @@ impl App {
             Some(job) => self.diff_load.load(job),
             None => {
                 self.diff_load.cancel();
-                self.show_diff(Diff::File(vec![]));
+                self.show_diff(Diff::empty());
             }
         }
     }
@@ -922,14 +1136,20 @@ impl App {
         }
     }
 
-    /// Shows `diff`, keeping the hunk selection within it. Keys in the diff pane go back to the file list when it
-    /// has no hunks to select.
-    fn show_diff(&mut self, diff: Diff) {
-        self.diff = diff;
+    /// Shows `diff`, keeping the hunk selection within it and dropping a line selection, whose lines it may no
+    /// longer have, and returns the diff it replaced. Keys in the diff pane go back to the file list when it has
+    /// no hunks to select.
+    fn show_diff(&mut self, diff: Diff) -> Diff {
+        let replaced = std::mem::replace(&mut self.diff, diff);
         self.hunk = self.hunk.min(self.hunks().count().saturating_sub(1));
-        if self.pane == Pane::Diff && self.hunks().next().is_none() {
-            self.pane = Pane::Files;
+        if let Pane::Diff(_) = self.pane {
+            let any = self.hunks().next().is_some();
+            self.pane = match any {
+                true => Pane::Diff(Select::Hunks),
+                false => Pane::Files,
+            };
         }
+        replaced
     }
 
     /// The files under the directory at `dir`, collapsed ones too, in tree order.
@@ -947,7 +1167,7 @@ impl App {
     }
 }
 
-enum Scroll {
+pub(crate) enum Scroll {
     Up,
     Down,
 }
@@ -1132,7 +1352,7 @@ mod tests {
                     vec![(Removed, "1".to_owned()), (Added, "2".to_owned())]
                 ),
                 (Some(PathBuf::from("b")), vec![(Added, "b".to_owned())]),
-                Pane::Diff,
+                Pane::Diff(Select::Hunks),
             )
         );
         assert_eq!(
@@ -1627,7 +1847,7 @@ mod tests {
         app.handle(KeyEvent::from(KeyCode::Char('j')));
         app.handle(KeyEvent::from(KeyCode::Enter));
 
-        assert_eq!(app.pane, Pane::Diff);
+        assert_eq!(app.pane, Pane::Diff(Select::Hunks));
     }
 
     #[test]
@@ -1642,6 +1862,318 @@ mod tests {
         app.settle_diff();
 
         assert_eq!(diff_lines(&app), vec![(LineKind::Added, "a".into())]);
+    }
+
+    /// f.txt's 20 numbered lines, committed.
+    fn numbered() -> String {
+        (1..=20).map(|n| format!("{n}\n")).collect()
+    }
+
+    /// Commits f.txt's numbered lines, then changes lines 2 and 17 in the worktree, two hunks apart.
+    fn two_changes(repo: &TempRepo) {
+        repo.write("f.txt", numbered());
+        repo.commit_all();
+        repo.write("f.txt", both_changed());
+    }
+
+    fn both_changed() -> String {
+        numbered()
+            .replace("\n2\n", "\ntwo\n")
+            .replace("17\n", "seventeen\n")
+    }
+
+    fn staged_text(repo: &TempRepo) -> String {
+        String::from_utf8(repo.git(["show", ":f.txt"])).unwrap()
+    }
+
+    #[test]
+    fn space_on_a_hunk_stages_only_it_and_the_next_hunk_takes_its_place() {
+        let repo = TempRepo::new();
+        two_changes(&repo);
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Char(' '));
+
+        let selected = app.hunks().nth(app.hunk).unwrap();
+        let added = selected
+            .lines()
+            .iter()
+            .find(|line| line.kind == LineKind::Added)
+            .map(|line| line.content.clone());
+        assert_eq!(
+            (staged_text(&repo), app.pane, added),
+            (
+                numbered().replace("\n2\n", "\ntwo\n"),
+                Pane::Diff(Select::Hunks),
+                Some(b"seventeen".to_vec())
+            )
+        );
+    }
+
+    #[test]
+    fn space_on_a_staged_hunk_unstages_it() {
+        let repo = TempRepo::new();
+        two_changes(&repo);
+        repo.git(["add", "f.txt"]);
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+
+        press(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(staged_text(&repo), numbered().replace("\n2\n", "\ntwo\n"));
+    }
+
+    #[test]
+    fn v_anchors_at_the_first_changed_line_and_j_extends_the_range_space_stages() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "a\nb\nc\n");
+        repo.commit_all();
+        repo.write("f.txt", "A\nB\nC\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Char('j'));
+        let selecting = app.pane;
+        press(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(
+            (selecting, staged_text(&repo), app.pane),
+            (
+                Pane::Diff(Select::Lines {
+                    line: 1,
+                    anchor: Some((0, 0))
+                }),
+                "c\n".to_owned(),
+                Pane::Diff(Select::Hunks)
+            )
+        );
+    }
+
+    #[test]
+    fn a_second_v_drops_the_anchor_so_space_stages_the_cursor_line_alone() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "a\nb\nc\n");
+        repo.commit_all();
+        repo.write("f.txt", "A\nB\nC\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Char('v'));
+        (0..3).for_each(|_| {
+            press(&mut app, KeyCode::Char('j'));
+        });
+        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(staged_text(&repo), "a\nb\nc\nA\n");
+    }
+
+    #[test]
+    fn esc_leaves_the_line_selection_then_the_diff() {
+        let repo = TempRepo::new();
+        two_changes(&repo);
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('v'));
+
+        press(&mut app, KeyCode::Esc);
+        let hunks = app.pane;
+        press(&mut app, KeyCode::Esc);
+
+        assert_eq!((hunks, app.pane), (Pane::Diff(Select::Hunks), Pane::Files));
+    }
+
+    #[test]
+    fn the_line_cursor_crosses_hunks_but_stops_at_the_end_of_its_section() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", numbered());
+        repo.commit_all();
+        repo.write("f.txt", numbered().replace("\n9\n", "\nnine\n"));
+        repo.git(["add", "f.txt"]);
+        repo.write("f.txt", both_changed().replace("\n9\n", "\nnine\n"));
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Char('v'));
+        (0..30).for_each(|_| {
+            press(&mut app, KeyCode::Char('j'));
+        });
+        let end = (app.hunk, app.pane);
+        press(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(
+            end,
+            (
+                1,
+                Pane::Diff(Select::Lines {
+                    line: 7,
+                    anchor: Some((0, 1))
+                })
+            )
+        );
+        assert_eq!(
+            staged_text(&repo),
+            both_changed().replace("\n9\n", "\nnine\n")
+        );
+    }
+
+    #[test]
+    fn the_line_cursor_scrolls_the_diff_only_as_far_as_keeps_it_in_view() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        repo.commit_all();
+        let added = (1..=30).map(|n| format!("{n}\n")).collect::<String>();
+        repo.write("f.txt", format!("x\n{added}"));
+        let mut app = repo.app();
+        app.diff_height = 5;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('v'));
+
+        (0..10).for_each(|_| {
+            press(&mut app, KeyCode::Char('j'));
+        });
+        let down = app.diff_scroll;
+        (0..10).for_each(|_| {
+            press(&mut app, KeyCode::Char('k'));
+        });
+
+        // The hunk header is row 0 and its context line row 1, so the cursor on line 11 is row 12.
+        assert_eq!((down, app.diff_scroll), (8, 2));
+    }
+
+    #[test]
+    fn space_once_a_reload_has_moved_the_selected_hunk_stages_nothing() {
+        let repo = TempRepo::new();
+        two_changes(&repo);
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+        repo.write("f.txt", numbered().replace("\n2\n", "\ntwo\n"));
+        let index = repo.index();
+
+        app.handle(KeyEvent::from(KeyCode::Char('r')));
+        app.handle(KeyEvent::from(KeyCode::Char(' ')));
+
+        assert_eq!(
+            (app.message.as_deref(), repo.index()),
+            (Some("the diff changed; select again"), index)
+        );
+    }
+
+    #[test]
+    fn space_once_a_reload_has_selected_another_file_with_the_same_hunk_stages_nothing() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "x\n");
+        repo.write("b.txt", "x\n");
+        repo.commit_all();
+        repo.write("a.txt", "y\n");
+        repo.write("b.txt", "y\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+        repo.write("a.txt", "x\n");
+        let index = repo.index();
+
+        app.handle(KeyEvent::from(KeyCode::Char('r')));
+        app.handle(KeyEvent::from(KeyCode::Char(' ')));
+
+        assert_eq!(
+            (app.message.as_deref(), repo.index()),
+            (Some("the diff changed; select again"), index)
+        );
+    }
+
+    #[test]
+    fn ctrl_d_and_ctrl_u_in_line_mode_carry_the_cursor_with_the_page() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        repo.commit_all();
+        let added = (1..=30).map(|n| format!("{n}\n")).collect::<String>();
+        repo.write("f.txt", format!("x\n{added}"));
+        let mut app = repo.app();
+        app.diff_height = 5;
+        app.diff_rows = 32;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('v'));
+
+        [KeyCode::Char('d'), KeyCode::Char('d'), KeyCode::Char('u')]
+            .into_iter()
+            .for_each(|code| {
+                app.handle(KeyEvent::new(code, KeyModifiers::CONTROL));
+            });
+
+        // Half a page is 2 rows: the cursor goes from line 1 to 5 and back to 3, row 4 in a view from row 2.
+        assert_eq!(
+            (app.pane, app.diff_scroll),
+            (
+                Pane::Diff(Select::Lines {
+                    line: 3,
+                    anchor: Some((0, 1))
+                }),
+                2
+            )
+        );
+    }
+
+    #[test]
+    fn space_once_a_reload_has_dropped_the_line_selection_stages_nothing() {
+        let repo = TempRepo::new();
+        two_changes(&repo);
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('v'));
+        let index = repo.index();
+
+        app.handle(KeyEvent::from(KeyCode::Char('r')));
+        app.handle(KeyEvent::from(KeyCode::Char(' ')));
+
+        assert_eq!(
+            (app.message.as_deref(), repo.index()),
+            (Some("the diff changed; select again"), index)
+        );
+    }
+
+    #[test]
+    fn space_in_a_commits_diff_is_refused() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "1\n");
+        repo.commit_all();
+        repo.write("f.txt", "2\n");
+        repo.commit_all();
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let index = repo.index();
+
+        press(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(
+            (app.message.as_deref(), repo.index()),
+            (Some("a commit's diff cannot be staged"), index)
+        );
+    }
+
+    #[test]
+    fn space_on_a_renamed_files_hunk_is_refused_with_the_reason() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", numbered());
+        repo.commit_all();
+        repo.git(["mv", "a.txt", "b.txt"]);
+        repo.write("b.txt", numbered().replace("\n2\n", "\ntwo\n"));
+        repo.git(["add", "b.txt"]);
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+        let index = repo.index();
+
+        press(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(
+            (app.message.as_deref(), repo.index()),
+            (Some("b.txt is renamed; unstage it whole"), index)
+        );
     }
 
     /// The `tid` of each event in a trace whose line contains `needle`.
