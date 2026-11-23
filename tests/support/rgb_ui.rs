@@ -152,6 +152,7 @@ impl Screen {
             ]
             .into_iter()
             .any(flag),
+            reverse: flag("reverse"),
         }
     }
 }

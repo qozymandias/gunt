@@ -26,6 +26,7 @@ use crate::{
         status::{Entry, File, Status},
     },
     nvim::{Edit, LspClient, Server},
+    paint::{Paint, PaintLoader, Snapshots},
     terminal::Shell,
     tree::{Key, Node, Row, View},
 };
@@ -53,6 +54,9 @@ pub struct App {
     /// What the diff pane shows: the last diff read, which a pending one replaces once read.
     pub(crate) diff: Diff,
     pub(crate) diff_load: DiffLoader,
+    /// The syntax highlighting of `diff`, once nvim has given it.
+    pub(crate) paint: Option<Paint>,
+    pub(crate) paint_load: PaintLoader,
     pub(crate) diff_scroll: usize,
     /// Rows the diff pane had, and rows the diff renders to, at the last draw; bounds half-page scrolling.
     pub(crate) diff_height: usize,
@@ -90,6 +94,8 @@ pub(crate) enum Focus {
 pub(crate) struct FileList {
     pub(crate) state: ListState,
     pub(crate) collapsed: HashSet<PathBuf>,
+    /// Rows the list showed at the last draw; `^j`/`^k` move half of them.
+    pub(crate) height: usize,
 }
 
 impl FileList {
@@ -112,7 +118,8 @@ impl FileList {
 pub(crate) struct LogList {
     pub(crate) history: Result<History, String>,
     pub(crate) state: ListState,
-    /// Rows the list showed at the last draw: the next page is read once the selection is that close to the end.
+    /// Rows the list, or an open commit's files in its place, showed at the last draw: the next page is read once
+    /// the selection is that close to the end, and `^j`/`^k` move half of them.
     pub(crate) height: usize,
     /// The commit Enter opened, whose files are listed in place of the log until Esc.
     pub(crate) files: Option<CommitFiles>,
@@ -194,13 +201,20 @@ impl Diff {
 pub(crate) struct Section {
     /// `None` for a commit's file.
     pub(crate) side: Option<Side>,
+    /// What its lines are highlighted from.
+    pub(crate) snapshots: Snapshots,
     pub(crate) diff: Result<FileDiff, String>,
 }
 
 impl Section {
-    pub(crate) fn new(side: Option<Side>, diff: rootcause::Result<FileDiff>) -> Self {
+    pub(crate) fn new(
+        side: Option<Side>,
+        snapshots: Snapshots,
+        diff: rootcause::Result<FileDiff>,
+    ) -> Self {
         Self {
             side,
+            snapshots,
             diff: diff.map_err(|report| report.format_current_context().to_string()),
         }
     }
@@ -287,6 +301,9 @@ enum Cycle {
 pub enum Flow {
     Continue,
     Quit,
+    /// Quit once nvim's unsaved buffers are known: at once when there are none, else after asking. The error, from
+    /// the step that led here, goes in the question.
+    TryQuit(Option<String>),
     /// Hand the terminal to nvim, opening the file given, or as nvim was left.
     Switch(Option<Edit>),
 }
@@ -302,6 +319,7 @@ impl App {
     ) -> rootcause::Result<Self> {
         let status = repo.status()?;
         let diff_load = DiffLoader::spawn(repo.clone())?;
+        let paint_load = PaintLoader::spawn(repo.clone())?;
         // The first draw resizes the shell to the pane.
         let shell_size = Size::new(80, 24);
         let mut app = Self {
@@ -321,6 +339,8 @@ impl App {
             },
             diff: Diff::empty(),
             diff_load,
+            paint: None,
+            paint_load,
             diff_scroll: 0,
             diff_height: 0,
             diff_rows: 0,
@@ -342,6 +362,7 @@ impl App {
     /// Events are polled on this thread: a background stdin reader would steal keys from the nvim client that
     /// takes the terminal on `e`.
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> rootcause::Result<()> {
+        self.server.catch_interrupts()?;
         self.draw(terminal)?;
         loop {
             let flow = if event::poll(FRAME)? {
@@ -352,10 +373,12 @@ impl App {
             } else {
                 let exited = self.tick(Instant::now());
                 let diff = self.poll_diff();
+                let paint = self.poll_paint();
                 let warm = self.warm_lsp();
                 let lsp = self.update_lsp();
                 if exited
                     || diff
+                    || paint
                     || warm
                     || lsp
                     || self.shell.as_ref().is_ok_and(Shell::take_output)
@@ -368,11 +391,17 @@ impl App {
             match flow {
                 Flow::Continue => {}
                 Flow::Quit => return Ok(()),
+                Flow::TryQuit(error) => {
+                    if self.try_quit(terminal, error) == Flow::Quit {
+                        return Ok(());
+                    }
+                }
                 Flow::Switch(edit) => self.switch(terminal, edit)?,
             }
             // Note: while keys arrive faster than a frame the idle branch never runs, so a diff read meanwhile is
             // taken here.
             self.poll_diff();
+            self.poll_paint();
             self.draw(terminal)?;
         }
     }
@@ -403,12 +432,23 @@ impl App {
         tracing::Span::current().record("key", tracing::field::display(key.code));
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match (self.pane, key.code) {
-            (_, KeyCode::Char('c')) if ctrl => return self.quit(None),
+            (Pane::Terminal(_), KeyCode::Char('c')) if ctrl => {
+                self.type_in_shell();
+                self.type_key(key, now);
+            }
+            // Note: a stray Ctrl-c (meant for a shell) must not quit; this arm also keeps it off any `c` binding.
+            (_, KeyCode::Char('c')) if ctrl => {}
             (Pane::Terminal(_), KeyCode::Char('d')) if ctrl => self.scroll_shell(Scroll::Down),
             (Pane::Terminal(_), KeyCode::Char('u')) if ctrl => self.scroll_shell(Scroll::Up),
             (_, KeyCode::Char('d')) if ctrl => self.scroll_diff(Scroll::Down),
             (_, KeyCode::Char('u')) if ctrl => self.scroll_diff(Scroll::Up),
-            (_, KeyCode::Char('q')) => return self.quit(None),
+            (Pane::Files, KeyCode::Char('j')) if ctrl => {
+                self.move_selection(self.half_list().cast_signed());
+            }
+            (Pane::Files, KeyCode::Char('k')) if ctrl => {
+                self.move_selection(-self.half_list().cast_signed());
+            }
+            (_, KeyCode::Char('q')) => return Flow::TryQuit(None),
             (_, KeyCode::Char('e')) => return self.edit(),
             (_, KeyCode::Tab) => self.cycle_pane(Cycle::Next),
             (_, KeyCode::BackTab) => self.cycle_pane(Cycle::Previous),
@@ -572,10 +612,14 @@ impl App {
         }
     }
 
-    /// Stops nvim and quits when it holds no unsaved buffers. Otherwise opens (or refreshes) the quit prompt,
-    /// showing `error` from the step that led here.
-    fn quit(&mut self, error: Option<String>) -> Flow {
-        let (buffers, error) = match self.server.modified_buffers() {
+    /// Stops nvim and quits when `buffers`, nvim's unsaved ones, is empty and `error` is none. Otherwise opens (or
+    /// refreshes) the quit prompt, showing `error` from the step that led here, or why `buffers` is unknown.
+    pub(crate) fn quit(
+        &mut self,
+        buffers: rootcause::Result<Vec<PathBuf>>,
+        error: Option<String>,
+    ) -> Flow {
+        let (buffers, error) = match buffers {
             Ok(buffers) if buffers.is_empty() && error.is_none() => {
                 self.server.quit();
                 return Flow::Quit;
@@ -594,7 +638,7 @@ impl App {
         match key.code {
             KeyCode::Char('w') => {
                 let error = self.server.write_all().err();
-                self.quit(error.map(|report| report.format_current_context().to_string()))
+                Flow::TryQuit(error.map(|report| report.format_current_context().to_string()))
             }
             KeyCode::Char('d') => {
                 self.server.quit();
@@ -757,6 +801,15 @@ impl App {
         }
     }
 
+    /// Half the rows the focused list showed at the last draw, at least one.
+    fn half_list(&self) -> usize {
+        let height = match self.focus {
+            Focus::Files => self.files.height,
+            Focus::Log => self.log.height,
+        };
+        (height / 2).max(1)
+    }
+
     /// Moves `state`'s selection `delta` rows within a list of `len`; whether it moved.
     fn step(state: &mut ListState, len: usize, delta: isize) -> bool {
         let Some(current) = state.selected() else {
@@ -781,15 +834,22 @@ impl App {
         else {
             return;
         };
+        let target = current.saturating_add_signed(delta);
         let last = history.commits().len().saturating_sub(1);
-        let next = current.saturating_add_signed(delta).min(last);
+        let next = target.min(last);
         self.log.state.select(Some(next));
         if history.is_complete() || last - next > self.log.height {
             return;
         }
-        if let Err(report) = history.load_page(&self.repo) {
-            self.log.history = Err(report.format_current_context().to_string());
-            self.log.state.select(None);
+        match history.load_page(&self.repo) {
+            Ok(()) => {
+                let last = history.commits().len().saturating_sub(1);
+                self.log.state.select(Some(target.min(last)));
+            }
+            Err(report) => {
+                self.log.history = Err(report.format_current_context().to_string());
+                self.log.state.select(None);
+            }
         }
     }
 
@@ -831,6 +891,61 @@ impl App {
     /// Shows the pending diff, waiting for it, for keys that act on its hunks; the diff it replaced, if any.
     pub(crate) fn settle_diff(&mut self) -> Option<Diff> {
         self.diff_load.settle().map(|diff| self.show_diff(diff))
+    }
+
+    /// Asks for the shown diff's highlighting once nvim has started and shows any that has come; whether
+    /// anything did, so needs drawing. Failing to highlight leaves the diff plain and says why.
+    pub(crate) fn poll_paint(&mut self) -> bool {
+        self.request_paint();
+        self.paint_load
+            .poll()
+            .map(|paint| self.show_paint(paint))
+            .is_some()
+    }
+
+    /// Asks for the shown diff's highlighting if it wants some and nvim has started.
+    fn request_paint(&mut self) {
+        if !self.paint_load.is_wanted() || !self.server.started() {
+            return;
+        }
+        match self.server.client() {
+            Ok(client) => self.paint_load.load(client, &self.diff),
+            Err(report) => {
+                self.paint_load.cancel();
+                self.notify(format!("highlighting: {}", report.format_current_context()));
+            }
+        }
+    }
+
+    fn show_paint(&mut self, paint: Result<Paint, String>) {
+        match paint {
+            Ok(paint) => self.paint = Some(paint),
+            Err(message) => self.notify(format!("highlighting: {message}")),
+        }
+    }
+
+    /// Shows the shown diff's highlighting, waiting for nvim to start and then for the highlighting.
+    #[cfg(test)]
+    pub(crate) fn settle_paint(&mut self) {
+        self.server
+            .wait_started(std::time::Duration::from_secs(10))
+            .unwrap();
+        self.request_paint();
+        if let Some(paint) = self.paint_load.settle() {
+            self.show_paint(paint);
+        }
+    }
+
+    /// `flow`, with a `TryQuit` carried out as the main loop does, but blocking without a terminal to draw on.
+    #[cfg(test)]
+    pub(crate) fn settle_quit(&mut self, flow: Flow) -> Flow {
+        match flow {
+            Flow::TryQuit(error) => {
+                let buffers = self.server.modified_buffers();
+                self.quit(buffers, error)
+            }
+            flow => flow,
+        }
     }
 
     fn focus_diff(&mut self) {
@@ -982,16 +1097,27 @@ impl App {
         }
     }
 
-    /// Stages the selected file in full when it has an unstaged change, else unstages it, then refreshes. A
+    /// Stages the selected file in full when it has an unstaged change, else unstages it, then refreshes. On a
+    /// directory, the same for every file under it at once: all are staged when any has an unstaged change. A
     /// failure is shown in the status line and leaves the list as it was.
     #[tracing::instrument(skip_all)]
     fn toggle_stage(&mut self) {
-        let Some(file) = self.selected() else {
+        let Some(row) = self.selected_row() else {
             return;
         };
-        let result = match file.unstaged {
-            Some(_) => self.repo.stage_file(file),
-            None => self.repo.unstage_file(file),
+        let result = match row.node {
+            Node::File(_) => match self.selected() {
+                Some(file) if file.unstaged.is_some() => self.repo.stage_file(file),
+                Some(file) => self.repo.unstage_file(file),
+                None => return,
+            },
+            Node::Dir { path, .. } => {
+                let files = self.files_under(&path);
+                match files.iter().any(|file| file.unstaged.is_some()) {
+                    true => self.repo.stage_files(&files),
+                    false => self.repo.unstage_files(&files),
+                }
+            }
         };
         match result {
             // Note: staging cannot move HEAD, so the log is left alone; a commit made elsewhere shows on the next
@@ -1141,6 +1267,8 @@ impl App {
     /// no hunks to select.
     fn show_diff(&mut self, diff: Diff) -> Diff {
         let replaced = std::mem::replace(&mut self.diff, diff);
+        self.paint = None;
+        self.paint_load.want();
         self.hunk = self.hunk.min(self.hunks().count().saturating_sub(1));
         if let Pane::Diff(_) = self.pane {
             let any = self.hunks().next().is_some();
@@ -1186,6 +1314,7 @@ mod tests {
     /// Presses `code`, then shows any diff it asked for, as the event loop does within a frame.
     fn press(app: &mut App, code: KeyCode) -> Flow {
         let flow = app.handle(KeyEvent::from(code));
+        let flow = app.settle_quit(flow);
         app.settle_diff();
         flow
     }
@@ -1592,6 +1721,26 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_on_the_focused_terminal_enters_input_mode_and_reaches_the_shell() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+        press(&mut app, KeyCode::BackTab);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        let flow = app.handle(ctrl_c);
+
+        assert_eq!(
+            (flow, app.pane),
+            (Flow::Continue, Pane::Terminal(Keys::Shell))
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shell(&mut app).exited().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "Ctrl-c never reached the shell");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn esc_esc_leaves_input_mode_sending_neither_and_refreshes() {
         let repo = TempRepo::new();
         let mut app = repo.app();
@@ -1757,6 +1906,32 @@ mod tests {
                 (LineKind::Added, "staged".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_shown_diff_is_painted_once_nvim_has_started() {
+        let repo = TempRepo::new();
+        repo.write("a.lua", "local a = 1\n");
+        let mut app = repo.app();
+
+        app.settle_paint();
+
+        let paint = app.paint.as_ref().expect("the diff shown is painted");
+        assert!(!paint.sections[0].new[&1].is_empty());
+    }
+
+    #[test]
+    fn selecting_another_file_drops_the_paint_of_the_last() {
+        let repo = TempRepo::new();
+        repo.write("a.lua", "local a = 1\n");
+        repo.write("b.lua", "local b = 2\n");
+        let mut app = repo.app();
+        app.settle_paint();
+        assert!(app.paint.is_some());
+
+        press(&mut app, KeyCode::Down);
+
+        assert!(app.paint.is_none());
     }
 
     #[test]
@@ -2320,15 +2495,37 @@ mod tests {
     }
 
     #[test]
-    fn q_and_ctrl_c_quit() {
+    fn ctrl_c_is_ignored_and_q_quits() {
         let repo = TempRepo::new();
         let mut app = repo.app();
 
         let ctrl_c = app.handle(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let ctrl_c = app.settle_quit(ctrl_c);
 
         assert_eq!(
-            (press(&mut app, KeyCode::Char('q')), ctrl_c),
-            (Flow::Quit, Flow::Quit)
+            (ctrl_c, press(&mut app, KeyCode::Char('q'))),
+            (Flow::Continue, Flow::Quit)
+        );
+    }
+
+    #[test]
+    fn q_with_nvim_busy_answers_at_once_and_leaves_the_wait_to_the_main_loop() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+        app.server.wait_started(Duration::from_secs(10)).unwrap();
+        app.server
+            .lua(
+                "vim.schedule(function() vim.uv.sleep(2000) end)",
+                Vec::new(),
+            )
+            .unwrap();
+
+        let start = Instant::now();
+        let flow = app.handle(KeyEvent::from(KeyCode::Char('q')));
+
+        assert_eq!(
+            (flow, start.elapsed() < Duration::from_secs(1)),
+            (Flow::TryQuit(None), true)
         );
     }
 
@@ -2461,6 +2658,52 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_j_and_ctrl_k_move_the_list_selection_half_a_page_within_the_list() {
+        let repo = TempRepo::new();
+        ["a", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .for_each(|name| repo.write(name, "1\n"));
+        let mut app = repo.app();
+        app.files.height = 4;
+
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        app.handle(ctrl('j'));
+        let after_one = app.files.state.selected();
+        (0..5).for_each(|_| _ = app.handle(ctrl('j')));
+        let at_end = app.files.state.selected();
+        app.handle(ctrl('k'));
+
+        assert_eq!(
+            (
+                after_one,
+                at_end,
+                app.files.state.selected(),
+                app.diff_scroll
+            ),
+            (Some(2), Some(5), Some(3), 0)
+        );
+        assert_eq!(selected_path(&app), Some(Path::new("d")));
+    }
+
+    #[test]
+    fn ctrl_j_past_the_last_commit_read_lands_in_the_next_page() {
+        let repo = TempRepo::new();
+        repo.empty_commits(PAGE + 50);
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        app.log.state.select(Some(PAGE - 12));
+        // A taller terminal since the last move: half the new height reaches past the commits read.
+        app.log.height = 40;
+
+        app.handle(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+
+        assert_eq!(
+            (commits_read(&app), app.log.state.selected()),
+            (PAGE + 50, Some(PAGE + 8))
+        );
+    }
+
+    #[test]
     fn selecting_another_file_scrolls_its_diff_to_the_top() {
         let repo = TempRepo::new();
         ["a", "b"]
@@ -2520,6 +2763,89 @@ mod tests {
                 (LineKind::Added, "three".into()),
             ]
         );
+    }
+
+    #[test]
+    fn space_on_a_directory_stages_every_file_under_it_then_unstages_them() {
+        let repo = TempRepo::new();
+        repo.write("ui/a", "1\n");
+        repo.write("ui/b", "1\n");
+        repo.write("uix/c", "1\n");
+        repo.commit_all();
+        repo.write("ui/a", "2\n");
+        repo.write("ui/b", "2\n");
+        repo.git(["add", "ui/b"]);
+        repo.write("ui/n", "new\n");
+        repo.write("uix/c", "2\n");
+        let mut app = repo.app();
+        let codes = |app: &App| {
+            let code =
+                |entry: &Option<Entry>| entry.as_ref().map_or(".", |entry| entry.change.code());
+            app.status
+                .files
+                .iter()
+                .map(|file| {
+                    let path = file.path.to_string_lossy().into_owned();
+                    (path, code(&file.staged), code(&file.unstaged))
+                })
+                .collect::<Vec<_>>()
+        };
+        let dir = app
+            .rows()
+            .iter()
+            .position(|row| row.key(&app.status.files) == Some(Key::Dir("ui".into())));
+        app.files.state.select(dir);
+
+        press(&mut app, KeyCode::Char(' '));
+        let staged = (codes(&app), app.selected_key());
+        press(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(
+            staged,
+            (
+                vec![
+                    ("ui/a".into(), "M", "."),
+                    ("ui/b".into(), "M", "."),
+                    ("ui/n".into(), "A", "."),
+                    ("uix/c".into(), ".", "M"),
+                ],
+                Some(Key::Dir("ui".into()))
+            )
+        );
+        assert_eq!(
+            (codes(&app), app.selected_key()),
+            (
+                vec![
+                    ("ui/a".into(), ".", "M"),
+                    ("ui/b".into(), ".", "M"),
+                    ("uix/c".into(), ".", "M"),
+                    ("ui/n".into(), ".", "?"),
+                ],
+                Some(Key::Dir("ui".into()))
+            )
+        );
+    }
+
+    #[test]
+    fn space_on_a_directory_with_a_conflict_under_it_names_it_and_leaves_the_index_alone() {
+        let repo = TempRepo::new();
+        repo.conflict("ui/f.txt");
+        repo.write("ui/a.txt", "new\n");
+        let index = repo.index();
+        let mut app = repo.app();
+        let dir = app
+            .rows()
+            .iter()
+            .position(|row| row.key(&app.status.files) == Some(Key::Dir("ui".into())));
+        app.files.state.select(dir);
+
+        press(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(
+            app.message.as_deref(),
+            Some("ui/f.txt has a merge conflict; resolve it with your merge tool")
+        );
+        assert_eq!(repo.index(), index);
     }
 
     #[test]

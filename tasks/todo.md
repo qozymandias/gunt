@@ -269,24 +269,25 @@ test compares against an RGB test UI's `grid_line`/`hl_attr_define` cells.
 ### T13: Highlighted diff view with overlay
 
 **Description:** Diff pane requests spans for both sides' snapshots (per the spec's snapshot table),
-overlays DiffAdd/DiffDelete backgrounds, caches per (blob id, resolved filetype), shows `no highlighter` in
+overlays DiffAdd/DiffDelete backgrounds, caches per (path, snapshot contents), shows `no highlighter` in
 the title.
 
 **Acceptance criteria:**
-- [ ] Overlay replaces background only; foreground and attributes kept
-- [ ] Unstaged diff highlights the disk file, not a modified buffer
-- [ ] Re-selecting an unchanged file does not re-request spans; identical content in `.lua` and `.txt`
+- [x] Overlay replaces background only; foreground and attributes kept
+- [x] Unstaged diff highlights the disk file, not a modified buffer
+- [x] Re-selecting an unchanged file does not re-request spans; identical content in `.lua` and `.txt`
       files gets separate cache entries
-- [ ] Unset colours resolve against `Normal`, and `reverse` swaps the resolved colours, as nvim draws them
-      (spans currently leave both to the terminal's defaults)
-- [ ] Composes with T15's line selection: the shaded range and reversed cursor line stay distinguishable
-      over the DiffAdd/DiffDelete overlay
+- [x] Unset colours resolve against `Normal`, and `reverse` swaps the resolved colours, as nvim draws them
+- [x] Composes with T15's line selection: the range takes `Visual`'s background and the cursor line's sign is
+      reversed, over the DiffAdd/DiffDelete overlay
 
 **Verification:**
-- [ ] `cargo test ui::diff_view` (snapshots), manual check against nvim with 3 colourschemes
+- [x] `cargo test paint:: ui::`
+- [ ] Manual check against nvim with 3 colourschemes
 
 **Dependencies:** T6, T12
-**Files likely touched:** `src/ui/diff_view.rs`, `src/nvim/highlight.rs`, `src/app.rs`
+**Files touched:** `src/paint.rs`, `src/ui/diff_view.rs`, `src/nvim/highlight.rs`, `src/nvim/mod.rs`,
+`src/app.rs`, `src/switch.rs`, `src/diff_load.rs`, `src/git/mod.rs`
 **Estimated scope:** M
 
 ## Phase 5: Hunk and line staging
@@ -685,17 +686,20 @@ per side from T30.
 ### T31: Stage and unstage a directory
 
 **Description:** `space` on a directory decides once: when any file under it has an unstaged change, one
-`git add -A` over every file's staging pathspecs; otherwise one `git reset -q` over every file's unstaging
-pathspecs (T32's). Refused with the first conflicted path when one is unmerged.
+`git add -A` over every file's staging pathspecs, fed on stdin; otherwise one `git update-index --index-info`
+over every file's index paths (T35's). Refused with the first conflicted path when one is unmerged.
+Raised the minimum git to 2.25 for `git add --pathspec-from-file`, since a directory's pathspecs can exceed
+ARG_MAX. Found and fixed on the way: status in normal untracked mode left out untracked files under a path
+whose file has an unstaged deletion (`d/p/q` under a deleted `d/p`), so staging `d` missed them.
 
 **Acceptance criteria:**
-- [ ] With an unstaged file under it, the index equals `git add -A` of every file under it (a fully staged
-      file stays staged); with none, `git reset` of every file under it
-- [ ] `src/uix` beside `src/ui`, and a rename out of the directory, are untouched
-- [ ] A conflict under the directory changes nothing and names the path
+- [x] With an unstaged file under it, the index equals `git add -A` of every file under it (a fully staged
+      file stays staged); with none, the unstaging of every file under it
+- [x] `src/uix` beside `src/ui`, and a rename out of the directory, are untouched
+- [x] A conflict under the directory changes nothing and names the path
 
 **Verification:**
-- [ ] `cargo test` (temp repos with real `git`); live run with Checkpoint 5e
+- [ ] `cargo test` (temp repos with real `git`) done; live run with Checkpoint 5e pending
 
 **Dependencies:** T32, T33
 **Files likely touched:** `src/git/stage.rs`, `src/app.rs`

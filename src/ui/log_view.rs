@@ -17,6 +17,7 @@ use crate::{
 impl App {
     #[tracing::instrument(skip_all)]
     pub(super) fn render_log(&mut self, frame: &mut Frame, area: Rect) {
+        self.log.height = usize::from(Block::bordered().inner(area).height);
         if self.log.files.is_some() {
             return self.render_commit_files(frame, area);
         }
@@ -31,7 +32,6 @@ impl App {
             Ok(history) => history.commits().iter().map(Commit::item).collect(),
         };
         let list = self.left_list(Focus::Log, " Log ".to_owned(), items);
-        self.log.height = usize::from(Block::bordered().inner(area).height);
         frame.render_stateful_widget(list, area, &mut self.log.state);
     }
 

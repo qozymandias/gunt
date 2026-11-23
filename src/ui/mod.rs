@@ -20,12 +20,15 @@ impl App {
     fn hints(&self) -> &'static str {
         match (self.pane, self.focus) {
             (Pane::Files, Focus::Files) => {
-                "j/k move  enter hunks/fold  e edit  space stage  ` tree  tab pane  ^d/^u scroll  r refresh  q quit"
+                "j/k move  ^j/^k half page  enter hunks/fold  e edit  space stage  ` tree  tab pane  ^d/^u scroll  \
+                 r refresh  q quit"
             }
             (Pane::Files, Focus::Log) if self.log.files.is_some() => {
-                "j/k move  enter hunks  e edit  esc log  tab pane  ^d/^u scroll  r refresh  q quit"
+                "j/k move  ^j/^k half page  enter hunks  e edit  esc log  tab pane  ^d/^u scroll  r refresh  q quit"
             }
-            (Pane::Files, Focus::Log) => "j/k move  enter files  tab pane  r refresh  q quit",
+            (Pane::Files, Focus::Log) => {
+                "j/k move  ^j/^k half page  enter files  tab pane  r refresh  q quit"
+            }
             (Pane::Diff(Select::Hunks), _) => {
                 "j/k hunk  v lines  space stage  e edit  esc files  ^d/^u scroll  r refresh  q quit"
             }
@@ -107,32 +110,44 @@ impl App {
 /// Text that is safe to put in a cell: lossy UTF-8, tabs expanded to 8-column stops, and control characters
 /// (which a terminal would act on) replaced.
 pub fn sanitise(bytes: &[u8]) -> String {
-    let mut column = 0;
-    let mut text = String::with_capacity(bytes.len());
-    String::from_utf8_lossy(bytes).chars().for_each(|ch| {
-        let ch = match ch {
-            '\t' => {
-                let spaces = 8 - column % 8;
-                text.extend(std::iter::repeat_n(' ', spaces));
-                column += spaces;
-                return;
-            }
-            ch if ch.is_control() => char::REPLACEMENT_CHARACTER,
-            ch => ch,
-        };
-        text.push(ch);
-        column += 1;
-    });
-    text
+    Sanitiser::default().push(bytes)
+}
+
+/// `sanitise` for a line in pieces, each piece's tabs expanded from the column the pieces before it reached.
+#[derive(Default)]
+pub struct Sanitiser {
+    column: usize,
+}
+
+impl Sanitiser {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        let mut text = String::with_capacity(bytes.len());
+        String::from_utf8_lossy(bytes).chars().for_each(|ch| {
+            let ch = match ch {
+                '\t' => {
+                    let spaces = 8 - self.column % 8;
+                    text.extend(std::iter::repeat_n(' ', spaces));
+                    self.column += spaces;
+                    return;
+                }
+                ch if ch.is_control() => char::REPLACEMENT_CHARACTER,
+                ch => ch,
+            };
+            text.push(ch);
+            self.column += 1;
+        });
+        text
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{collections::HashMap, ops::Range, path::PathBuf};
 
     use ratatui::{
         Terminal,
         backend::TestBackend,
+        buffer::Cell,
         crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
         layout::Rect,
         style::{Color, Modifier},
@@ -141,7 +156,8 @@ mod tests {
     use super::*;
     use crate::{
         app::QuitPrompt,
-        nvim::{ClientState, LspClient, Task},
+        nvim::{self, ClientState, LspClient, Rgb, Task, Theme},
+        paint::{Paint, SectionPaint},
         test_support::TempRepo,
     };
 
@@ -247,8 +263,8 @@ mod tests {
             .join("\n")
     }
 
-    /// The mark of the first cell of `needle` on screen: `>` reversed, `s` on dark grey, `.` neither.
-    fn mark_of(terminal: &Terminal<TestBackend>, needle: &str) -> char {
+    /// The cell `offset` columns after the first cell of `needle` on screen.
+    fn cell_of(terminal: &Terminal<TestBackend>, needle: &str, offset: u16) -> Cell {
         let buffer = terminal.backend().buffer();
         let area = buffer.area;
         let (x, y) = area
@@ -262,12 +278,281 @@ mod tests {
                 Some((row.x + u16::try_from(column).unwrap(), row.y))
             })
             .unwrap_or_else(|| panic!("{needle} is not on screen"));
-        let cell = &buffer[(x, y)];
+        buffer[(x + offset, y)].clone()
+    }
+
+    /// The mark of the first cell of `needle` on screen: `>` reversed, `s` on dark grey, `.` neither.
+    fn mark_of(terminal: &Terminal<TestBackend>, needle: &str) -> char {
+        let cell = cell_of(terminal, needle, 0);
         match (cell.modifier.contains(Modifier::REVERSED), cell.bg) {
             (true, _) => '>',
             (false, Color::DarkGray) => 's',
             _ => '.',
         }
+    }
+
+    const NORMAL_FG: u32 = 0x10_10_10;
+    const NORMAL_BG: u32 = 0x20_20_20;
+    const ADDED: u32 = 0x00_30_00;
+    const REMOVED: u32 = 0x30_00_00;
+    const VISUAL: u32 = 0x40_40_40;
+
+    fn theme() -> Theme {
+        Theme {
+            fg: Some(Rgb(NORMAL_FG)),
+            bg: Some(Rgb(NORMAL_BG)),
+            added: Some(Rgb(ADDED)),
+            removed: Some(Rgb(REMOVED)),
+            visual: Some(Rgb(VISUAL)),
+        }
+    }
+
+    /// Byte columns `columns` of 1-based `line`, keyed for a `SectionPaint` side.
+    fn spans(line: u32, spans: &[(Range<usize>, nvim::Style)]) -> (u32, Vec<nvim::Span>) {
+        let spans = spans
+            .iter()
+            .map(|(columns, style)| nvim::Span {
+                line: usize::try_from(line - 1).unwrap(),
+                start: columns.start,
+                end: columns.end,
+                style: *style,
+            })
+            .collect();
+        (line, spans)
+    }
+
+    fn fg(colour: u32) -> nvim::Style {
+        nvim::Style {
+            fg: Some(Rgb(colour)),
+            ..nvim::Style::default()
+        }
+    }
+
+    #[test]
+    fn a_highlighted_line_keeps_its_syntax_colours_over_the_diff_background() {
+        let repo = TempRepo::new();
+        repo.write("f.lua", "keep\nlocal a = 1\n");
+        repo.commit_all();
+        repo.write("f.lua", "keep\nlocal b = 2\n");
+        let mut app = repo.app();
+        let bold = nvim::Style {
+            bold: true,
+            ..fg(0xbb_00_00)
+        };
+        app.paint = Some(Paint {
+            theme: theme(),
+            sections: vec![SectionPaint {
+                old: HashMap::from([spans(2, &[(0..5, fg(0xaa_00_00))])]),
+                new: HashMap::from([
+                    spans(1, &[(0..4, fg(0xcc_00_00))]),
+                    spans(2, &[(0..5, bold)]),
+                ]),
+                plain: false,
+            }],
+        });
+
+        let terminal = draw(&mut app, 72, 17);
+
+        let looks = |needle, offset| {
+            let cell = cell_of(&terminal, needle, offset);
+            (cell.fg, cell.bg, cell.modifier)
+        };
+        let rgb = Color::from_u32;
+        assert_eq!(
+            [
+                looks(" keep", 1),
+                looks("-local a", 1),
+                looks("-local a", 7),
+                looks("+local b", 0),
+                looks("+local b", 1),
+                looks("+local b", 7),
+                looks("+local b", 20),
+            ],
+            [
+                (rgb(0xcc_00_00), rgb(NORMAL_BG), Modifier::empty()),
+                (rgb(0xaa_00_00), rgb(REMOVED), Modifier::empty()),
+                (rgb(NORMAL_FG), rgb(REMOVED), Modifier::empty()),
+                (Color::Green, rgb(ADDED), Modifier::empty()),
+                (rgb(0xbb_00_00), rgb(ADDED), Modifier::BOLD),
+                (rgb(NORMAL_FG), rgb(ADDED), Modifier::empty()),
+                (rgb(NORMAL_FG), rgb(ADDED), Modifier::empty()),
+            ]
+        );
+    }
+
+    /// The row on screen holding `needle`.
+    fn row_of(terminal: &Terminal<TestBackend>, needle: &str) -> String {
+        let buffer = terminal.backend().buffer();
+        buffer
+            .area
+            .rows()
+            .map(|row| {
+                row.columns()
+                    .map(|at| buffer[(at.x, at.y)].symbol())
+                    .collect::<String>()
+            })
+            .find(|text| text.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} is not on screen"))
+    }
+
+    #[test]
+    fn a_file_whose_filetype_has_no_highlighter_says_so_in_the_title() {
+        let repo = TempRepo::new();
+        repo.write("f.xyz", "a\n");
+        repo.commit_all();
+        repo.write("f.xyz", "b\n");
+        let mut app = repo.app();
+        app.paint = Some(Paint {
+            theme: theme(),
+            sections: vec![SectionPaint {
+                plain: true,
+                ..SectionPaint::default()
+            }],
+        });
+
+        let terminal = draw(&mut app, 72, 17);
+
+        assert!(row_of(&terminal, "Unstaged: f.xyz").contains("no highlighter"));
+    }
+
+    #[test]
+    fn a_directorys_file_with_no_highlighter_says_so_in_its_header() {
+        let repo = TempRepo::new();
+        repo.write("d/a.xyz", "a\n");
+        repo.write("d/b.xyz", "b\n");
+        repo.commit_all();
+        repo.write("d/a.xyz", "A\n");
+        repo.write("d/b.xyz", "B\n");
+        let mut app = repo.app();
+        app.paint = Some(Paint {
+            theme: theme(),
+            sections: vec![
+                SectionPaint::default(),
+                SectionPaint {
+                    plain: true,
+                    ..SectionPaint::default()
+                },
+            ],
+        });
+
+        let terminal = draw(&mut app, 72, 17);
+
+        assert_eq!(
+            [
+                row_of(&terminal, "d/ (2 files)").contains("no highlighter"),
+                row_of(&terminal, "d/a.xyz").contains("no highlighter"),
+                row_of(&terminal, "d/b.xyz").contains("no highlighter"),
+            ],
+            [false, false, true]
+        );
+    }
+
+    #[test]
+    fn a_reversed_span_on_a_changed_line_shows_the_diff_background_once_the_terminal_swaps_it() {
+        let repo = TempRepo::new();
+        repo.write("f.lua", "x\n");
+        repo.commit_all();
+        repo.write("f.lua", "x\ny\n");
+        let mut app = repo.app();
+        let reversed = nvim::Style {
+            reverse: true,
+            ..nvim::Style::default()
+        };
+        app.paint = Some(Paint {
+            theme: theme(),
+            sections: vec![SectionPaint {
+                new: HashMap::from([spans(2, &[(0..1, reversed)])]),
+                ..SectionPaint::default()
+            }],
+        });
+
+        let terminal = draw(&mut app, 72, 17);
+
+        let cell = cell_of(&terminal, "+y", 1);
+        assert_eq!(
+            (cell.fg, cell.bg, cell.modifier),
+            (
+                Color::from_u32(ADDED),
+                Color::from_u32(NORMAL_BG),
+                Modifier::REVERSED
+            )
+        );
+    }
+
+    #[test]
+    fn spans_land_on_their_bytes_past_tabs_wide_bytes_and_a_carriage_return() {
+        let repo = TempRepo::new();
+        repo.write("f.lua", "x\n");
+        repo.commit_all();
+        repo.write("f.lua", "x\na\tb\n\u{e9} = z\r\n");
+        let mut app = repo.app();
+        let red = fg(0xaa_00_00);
+        app.paint = Some(Paint {
+            theme: theme(),
+            sections: vec![SectionPaint {
+                new: HashMap::from([spans(2, &[(0..1, red)]), spans(3, &[(5..7, red)])]),
+                ..SectionPaint::default()
+            }],
+        });
+
+        let terminal = draw(&mut app, 72, 17);
+
+        let fg = |needle, offset| cell_of(&terminal, needle, offset).fg;
+        assert_eq!(cell_of(&terminal, "+a", 9).symbol(), "b");
+        assert_eq!(
+            [fg("+a", 1), fg("+a", 9), fg("= z", 0), fg("= z", 2)],
+            [
+                Color::from_u32(0xaa_00_00),
+                Color::from_u32(NORMAL_FG),
+                Color::from_u32(NORMAL_FG),
+                Color::from_u32(0xaa_00_00),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_selection_over_highlighting_takes_visuals_background_and_reverses_the_cursors_sign() {
+        let repo = TempRepo::new();
+        repo.write("f.lua", "keep\na\nb\nc\n");
+        repo.commit_all();
+        repo.write("f.lua", "keep\nA\nB\nC\n");
+        let mut app = repo.app();
+        [KeyCode::Enter, KeyCode::Char('v'), KeyCode::Char('j')]
+            .into_iter()
+            .for_each(|code| {
+                app.handle(KeyEvent::from(code));
+            });
+        app.paint = Some(Paint {
+            theme: theme(),
+            sections: vec![SectionPaint {
+                old: HashMap::from([spans(2, &[(0..1, fg(0xaa_00_00))])]),
+                ..SectionPaint::default()
+            }],
+        });
+
+        let terminal = draw(&mut app, 72, 17);
+
+        let looks = |needle, offset| {
+            let cell = cell_of(&terminal, needle, offset);
+            (cell.fg, cell.bg, cell.modifier)
+        };
+        let rgb = Color::from_u32;
+        assert_eq!(
+            [
+                looks("-a", 0),
+                looks("-a", 1),
+                looks("-b", 0),
+                looks("-b", 1),
+                looks("-c", 1)
+            ],
+            [
+                (Color::Red, rgb(VISUAL), Modifier::empty()),
+                (rgb(0xaa_00_00), rgb(VISUAL), Modifier::empty()),
+                (Color::Red, rgb(VISUAL), Modifier::REVERSED),
+                (rgb(NORMAL_FG), rgb(VISUAL), Modifier::empty()),
+                (rgb(NORMAL_FG), rgb(REMOVED), Modifier::empty()),
+            ]
+        );
     }
 
     #[test]

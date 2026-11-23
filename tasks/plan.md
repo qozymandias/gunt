@@ -75,7 +75,7 @@ all --> T17 CI --> T18 release walk-through
 
 ### Phase 4: Highlighting
 - [x] T12: Highlight engine with the RGB-UI oracle
-- [ ] T13: Highlighted diff view with overlay
+- [x] T13: Highlighted diff view with overlay (manual check with 3 colourschemes pending)
 
 ### Phase 5: Hunk and line staging
 - [x] T14: Patch generator and staging laws

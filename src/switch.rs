@@ -1,5 +1,5 @@
 //! The handover between gzy and nvim: `e` picks the file nvim should open, the terminal goes to `nvim --remote-ui`
-//! until its UI detaches, and gzy then selects the hunk under nvim's cursor.
+//! until its UI detaches, and gzy then selects the hunk under nvim's cursor. Quitting waits on nvim here too.
 
 use std::{
     io::stdout,
@@ -37,6 +37,8 @@ enum NvimWait {
     Start,
     /// To answer, which it does only once its main loop is free.
     Answer,
+    /// To list its unsaved buffers before gzy quits.
+    Quit,
 }
 
 impl NvimWait {
@@ -44,6 +46,7 @@ impl NvimWait {
         match self {
             Self::Start => "waiting for nvim to start - Esc cancels",
             Self::Answer => "nvim is busy - waiting, Esc cancels",
+            Self::Quit => "nvim is busy - waiting to quit, Esc cancels",
         }
     }
 
@@ -51,6 +54,7 @@ impl NvimWait {
         match self {
             Self::Start => "nvim is still starting - e tries again",
             Self::Answer => "nvim is still busy - e tries again",
+            Self::Quit => "nvim is still busy - its unsaved buffers are unknown",
         }
     }
 
@@ -131,6 +135,8 @@ impl App {
             terminal.clear()?;
             Ok(())
         })?;
+        // Note: the colourscheme or parsers may have changed in nvim.
+        self.paint_load.forget();
         let place = match client {
             Err(err) => Err(report!("running nvim --remote-ui: {err}")),
             Ok(_) if !self.server.alive() => Err(report!("nvim exited; e starts it again")),
@@ -175,6 +181,23 @@ impl App {
                 .insert(0, "nvim restarted - LSP cold".to_owned());
         }
         Ok(attach)
+    }
+
+    /// Quits once nvim holds no unsaved buffers, else asks first, saying so on screen while nvim is slow to answer.
+    /// Giving up the wait asks too, as the buffers are then unknown.
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn try_quit(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        error: Option<String>,
+    ) -> Flow {
+        let mut asking = self.server.ask_modified_buffers();
+        let buffers = self.wait_on_nvim(terminal, NvimWait::Quit, |server| {
+            server.poll_modified_buffers(&mut asking, WAIT_SLICE)
+        });
+        // Left showing by a wait given up, which the quit prompt now says in its place.
+        self.message = None;
+        self.quit(buffers, error)
     }
 
     /// Polls `poll` until it has an answer, which has no deadline as a busy nvim answers late rather than never.

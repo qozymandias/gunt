@@ -535,14 +535,20 @@ local function combine(style, attrs)
     bold = (attrs.bold or false) or (not nocombine and style.bold),
     italic = (attrs.italic or false) or (not nocombine and style.italic),
     underline = underlined(attrs) or (not nocombine and style.underline),
+    reverse = (attrs.reverse or false) or (not nocombine and style.reverse),
   }
 end
 
 local function same(a, b)
-  return a.fg == b.fg and a.bg == b.bg and a.bold == b.bold and a.italic == b.italic and a.underline == b.underline
+  return a.fg == b.fg
+    and a.bg == b.bg
+    and a.bold == b.bold
+    and a.italic == b.italic
+    and a.underline == b.underline
+    and a.reverse == b.reverse
 end
 
-local plain = { bold = false, italic = false, underline = false }
+local plain = { bold = false, italic = false, underline = false, reverse = false }
 
 -- Spans for `row` (0-based) of `text`, from `marks` sorted as nvim applies them; `attrs` caches group attributes.
 local function line_spans(row, text, marks_on_line, attrs, spans)
@@ -612,8 +618,8 @@ local utf8_bom = '\239\187\191'
 
 -- Highlights `ranges` ({first, last} rows, 0-based, last exclusive) of `text` as the contents of `path`, as nvim's
 -- treesitter highlighter draws them under the current colourscheme. Returns a list of
--- {row, start_col, end_col, fg, bg, bold, italic, underline} spans with byte columns into `text` and nil for a
--- default colour, or nil when the file's filetype has no parser with highlights.
+-- {row, start_col, end_col, fg, bg, bold, italic, underline, reverse} spans with byte columns into `text` and nil
+-- for a default colour, or nil when the file's filetype has no parser with highlights.
 local function highlight(path, text, ranges)
   local buf = vim.api.nvim_create_buf(false, true)
   local ok, result = pcall(function()
@@ -669,6 +675,7 @@ local function highlight(path, text, ranges)
           style.bold,
           style.italic,
           style.underline,
+          style.reverse,
         }
       end)
       :totable()
@@ -690,6 +697,26 @@ function M.highlight(path, text, ranges)
     error(result, 0)
   end
   return result
+end
+
+-- {fg, bg} of Normal, then the backgrounds nvim draws DiffAdd, DiffDelete and Visual with: a reversed group's is its
+-- foreground, or Normal's when it sets none. nil where the terminal's default colour shows.
+function M.theme()
+  local normal = vim.api.nvim_get_hl(0, { name = 'Normal', link = false })
+  local function background(name)
+    local attrs = vim.api.nvim_get_hl(0, { name = name, link = false })
+    if attrs.reverse then
+      return attrs.fg or normal.fg or vim.NIL
+    end
+    return attrs.bg or vim.NIL
+  end
+  return {
+    normal.fg or vim.NIL,
+    normal.bg or vim.NIL,
+    background('DiffAdd'),
+    background('DiffDelete'),
+    background('Visual'),
+  }
 end
 
 return M

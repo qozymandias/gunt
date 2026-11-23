@@ -1,6 +1,7 @@
 //! File-level staging and unstaging.
 
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
     iter,
     os::unix::ffi::OsStrExt,
@@ -15,19 +16,60 @@ use crate::git::status::{Change, Entry, File, Object};
 impl Repo {
     /// Stages `file` in full, as `git add -A` would. Only its own path: a staged rename's original path is in
     /// neither the index nor the worktree, and `git add` fails on a pathspec that matches nothing.
-    #[tracing::instrument(skip_all)]
     pub fn stage_file(&self, file: &File) -> rootcause::Result<()> {
-        file.refuse_conflict()?;
-        file.refuse_nested_repository()?;
-        let below = match file.is_submodule() || self.root().join(&file.path).is_symlink() {
-            true => Below::Matched,
-            false => Below::Excluded,
-        };
-        let mut command = self.git_with(Pathspecs::Magic);
-        command
-            .args(["add", "-A", "--"])
-            .args(below.pathspecs(&file.path));
-        command.run(&[0])?;
+        self.stage_files(&[file])
+    }
+
+    /// Stages every one of `files` with an unstaged change in full with one `git add`, each as `stage_file`
+    /// would; nothing when one has a merge conflict or is an untracked repository, naming the first. A file
+    /// under another's path (`d/p/q` under a deleted `d/p`) is staged by that file's pathspec, which then
+    /// matches everything under it.
+    #[tracing::instrument(skip_all)]
+    pub fn stage_files(&self, files: &[&File]) -> rootcause::Result<()> {
+        files.iter().try_for_each(|file| file.refuse_conflict())?;
+        files
+            .iter()
+            .try_for_each(|file| file.refuse_nested_repository())?;
+        // A file with nothing unstaged is staged in full already, and a staged deletion matches no path.
+        let files = files
+            .iter()
+            .filter(|file| file.unstaged.is_some())
+            .collect::<Vec<_>>();
+        // `git add -A` with no pathspec stages the whole worktree.
+        if files.is_empty() {
+            return Ok(());
+        }
+        let paths = files
+            .iter()
+            .map(|file| file.path.as_path())
+            .collect::<HashSet<_>>();
+        let above = files
+            .iter()
+            .flat_map(|file| file.path.ancestors().skip(1))
+            .collect::<HashSet<_>>();
+        let input = files
+            .iter()
+            // Named on its own beside a symlink it is under, `git add` refuses it as beyond the symlink.
+            .filter(|file| !file.path.ancestors().skip(1).any(|dir| paths.contains(dir)))
+            .flat_map(|file| {
+                let below = match above.contains(file.path.as_path())
+                    || file.is_submodule()
+                    || self.root().join(&file.path).is_symlink()
+                {
+                    true => Below::Matched,
+                    false => Below::Excluded,
+                };
+                below.pathspecs(&file.path)
+            })
+            .fold(Vec::new(), |mut input, pathspec| {
+                input.extend(pathspec.as_bytes());
+                input.push(0);
+                input
+            });
+        // On stdin: a directory's pathspecs can exceed ARG_MAX, and one command keeps the index write whole.
+        self.git_with(Pathspecs::Magic)
+            .args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"])
+            .feed(&input, &[0])?;
         Ok(())
     }
 
@@ -35,42 +77,90 @@ impl Repo {
     /// each path HEAD has a blob or submodule at is restored to it, and every other path is removed. Exact paths,
     /// never pathspecs; but as with `git reset`, restoring `d` drops any other staged `d/...` entry, and restoring
     /// `d/f` a staged `d`, since the index cannot hold a file and a directory of the same name.
-    #[tracing::instrument(skip_all)]
     pub fn unstage_file(&self, file: &File) -> rootcause::Result<()> {
-        file.refuse_conflict()?;
-        let paths = file.index_paths().collect::<Vec<_>>();
-        let head = self.head_entries(&paths)?;
-        let mut command = self.git();
-        // --replace lets `d/f` back in while the rename's `d` is still in the index; --force-remove then drops it.
-        command.args(["update-index", "--add", "--replace"]);
-        head.iter().for_each(|entry| {
-            command.arg("--cacheinfo").arg(entry.cacheinfo());
-        });
-        command.args(["--force-remove", "--"]).args(
-            paths
-                .iter()
-                .filter(|path| !head.iter().any(|entry| entry.path == **path)),
-        );
-        command.run(&[0]).map(drop)
+        self.unstage_files(&[file])
     }
 
-    /// HEAD's blobs and submodules at exactly `paths`; none on an unborn HEAD.
-    fn head_entries(&self, paths: &[&Path]) -> rootcause::Result<Vec<HeadEntry>> {
-        let Some(head) = self.head()? else {
-            return Ok(Vec::new());
+    /// Unstages every one of `files` in one index write, each as `unstage_file` would; nothing when one has a
+    /// merge conflict, naming the first.
+    #[tracing::instrument(skip_all)]
+    pub fn unstage_files(&self, files: &[&File]) -> rootcause::Result<()> {
+        files.iter().try_for_each(|file| file.refuse_conflict())?;
+        let paths = files
+            .iter()
+            .flat_map(|file| file.index_paths())
+            .collect::<Vec<_>>();
+        let head = self.head()?;
+        let entries = match &head {
+            Some(head) => self.head_entries(head, &paths)?,
+            None => Vec::new(),
         };
-        let mut command = self.git();
-        command.args(["ls-tree", "-z", &head, "--"]).args(paths);
-        let output = command.run(&[0])?;
-        let entries = output
-            .split(|byte| *byte == 0)
+        // Mode 0 removes a path, whatever well-formed object id comes with it (git-update-index, USING
+        // --INDEX-INFO); HEAD's id, else the empty blob's, is one in the repository's hash.
+        let removal = match head {
+            Some(head) => head,
+            None => self.empty_blob()?,
+        };
+        let restored = entries
+            .iter()
+            .map(|entry| entry.path.as_path())
+            .collect::<HashSet<_>>();
+        let removed = paths
+            .iter()
+            .filter(|path| !restored.contains(*path))
+            .map(|path| (format!("0 {removal}\t"), path.as_os_str()));
+        let input = entries
+            .iter()
+            .map(|entry| {
+                let meta = format!("{} {} {}\t", entry.mode, entry.kind, entry.oid);
+                (meta, entry.path.as_os_str())
+            })
+            .chain(removed)
+            .fold(Vec::new(), |mut input, (meta, path)| {
+                input.extend(meta.as_bytes());
+                input.extend(path.as_bytes());
+                input.push(0);
+                input
+            });
+        // --replace lets `d/f` back in while the rename's `d` is still in the index; its removal follows.
+        // --index-info reads stdin as soon as it is parsed, so the options it relies on come before it.
+        self.git()
+            .args(["update-index", "--add", "--replace", "-z", "--index-info"])
+            .feed(&input, &[0])
+            .map(drop)
+    }
+
+    /// The empty blob's id, in the repository's hash.
+    fn empty_blob(&self) -> rootcause::Result<String> {
+        let output = self
+            .git()
+            .args(["hash-object", "-t", "blob", "--stdin"])
+            .feed(b"", &[0])?;
+        let id = String::from_utf8(output).context("reading the empty blob's id")?;
+        Ok(id.trim_end().to_owned())
+    }
+
+    /// HEAD's blobs and submodules at exactly `paths`, read in batches that each fit in one command line.
+    fn head_entries(&self, head: &str, paths: &[&Path]) -> rootcause::Result<Vec<HeadEntry>> {
+        let wanted = paths.iter().copied().collect::<HashSet<_>>();
+        let outputs = super::batches(paths.iter().map(|path| path.as_os_str()))
+            .into_iter()
+            .map(|batch| {
+                let mut command = self.git();
+                command.args(["ls-tree", "-z", head, "--"]).args(batch);
+                command.run(&[0])
+            })
+            .collect::<rootcause::Result<Vec<_>>>()?;
+        let entries = outputs
+            .iter()
+            .flat_map(|output| output.split(|byte| *byte == 0))
             .filter(|record| !record.is_empty())
             .map(HeadEntry::parse)
             .collect::<rootcause::Result<Vec<_>>>()?;
         // Given a directory and a path under it, ls-tree lists everything the directory holds.
         Ok(entries
             .into_iter()
-            .filter(|entry| entry.kind != "tree" && paths.contains(&entry.path.as_path()))
+            .filter(|entry| entry.kind != "tree" && wanted.contains(entry.path.as_path()))
             .collect())
     }
 }
@@ -109,13 +199,6 @@ impl HeadEntry {
             path: PathBuf::from(OsStr::from_bytes(&record[tab + 1..])),
         })
     }
-
-    /// The `<mode>,<oid>,<path>` argument of `git update-index --cacheinfo`.
-    fn cacheinfo(&self) -> OsString {
-        let mut cacheinfo = OsString::from(format!("{},{},", self.mode, self.oid));
-        cacheinfo.push(&self.path);
-        cacheinfo
-    }
 }
 
 /// What a file's pathspecs do with the paths under it.
@@ -124,8 +207,9 @@ enum Below {
     /// Excluded: a pathspec also matches everything under a directory of its name, such as an untracked `d/p/q`
     /// beside a deleted `d/p`, or HEAD's source of a rename out of it.
     Excluded,
-    /// Matched. Excluding `sub/` excludes the submodule `sub` itself, and `git add` refuses any pathspec beyond a
-    /// symlink, so a directory a symlink replaced stages with it.
+    /// Matched. Excluding `sub/` excludes the submodule `sub` itself, `git add` refuses any pathspec beyond a
+    /// symlink, so a directory a symlink replaced stages with it, and a file staged with others under its path
+    /// would exclude them, since an exclude applies to every pathspec of a command.
     Matched,
 }
 
@@ -190,7 +274,7 @@ impl File {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, path::PathBuf};
+    use std::{collections::HashSet, ffi::OsStr, path::PathBuf};
 
     use super::*;
     use crate::{
@@ -627,6 +711,152 @@ mod tests {
         let expected = "f.txt has a merge conflict; resolve it with your merge tool";
         assert_eq!(refused, [expected, expected]);
         assert_eq!(repo.index(), index);
+    }
+
+    #[test]
+    fn staging_a_deleted_file_with_an_untracked_file_under_its_name_stages_both() {
+        let repo = TempRepo::new();
+        repo.write("d/p", "file\n");
+        repo.commit_all();
+        std::fs::remove_file(repo.path().join("d/p")).unwrap();
+        repo.write("d/p/q", "now a directory\n");
+        let git = repo.repo();
+        let status = git.status().unwrap();
+
+        git.stage_files(&[file(&status, "d/p"), file(&status, "d/p/q")])
+            .unwrap();
+
+        assert_eq!(
+            codes(&git.status().unwrap()),
+            [("d/p".to_owned(), "D", "."), ("d/p/q".to_owned(), "A", ".")]
+        );
+    }
+
+    #[test]
+    fn staging_files_with_a_staged_deletion_among_them_stages_the_rest() {
+        let repo = TempRepo::new();
+        repo.write("d/edited", "1\n");
+        repo.write("d/gone", "1\n");
+        repo.commit_all();
+        repo.git(["rm", "-q", "d/gone"]);
+        repo.write("d/edited", "2\n");
+        let git = repo.repo();
+        let status = git.status().unwrap();
+
+        git.stage_files(&[file(&status, "d/edited"), file(&status, "d/gone")])
+            .unwrap();
+
+        assert_eq!(
+            codes(&git.status().unwrap()),
+            [
+                ("d/edited".to_owned(), "M", "."),
+                ("d/gone".to_owned(), "D", ".")
+            ]
+        );
+    }
+
+    #[test]
+    fn staging_a_symlink_with_the_files_of_the_directory_it_replaced_stages_all() {
+        let repo = TempRepo::new();
+        repo.write("d/link/a", "x\n");
+        repo.write("target", "t\n");
+        repo.commit_all();
+        std::fs::remove_dir_all(repo.path().join("d/link")).unwrap();
+        std::os::unix::fs::symlink("../target", repo.path().join("d/link")).unwrap();
+        let git = repo.repo();
+        let status = git.status().unwrap();
+
+        git.stage_files(&[file(&status, "d/link"), file(&status, "d/link/a")])
+            .unwrap();
+
+        assert_eq!(
+            codes(&git.status().unwrap()),
+            [
+                ("d/link".to_owned(), "A", "."),
+                ("d/link/a".to_owned(), "D", ".")
+            ]
+        );
+    }
+
+    #[test]
+    fn files_with_a_conflict_among_them_are_refused_by_its_name_and_the_index_left_alone() {
+        let repo = TempRepo::new();
+        repo.conflict("f.txt");
+        repo.write("a.txt", "new\n");
+        let index = repo.index();
+        let git = repo.repo();
+        let status = git.status().unwrap();
+        let files = [file(&status, "a.txt"), file(&status, "f.txt")];
+
+        let refused = [git.stage_files(&files), git.unstage_files(&files)].map(|result| {
+            result
+                .map_err(|report| report.format_current_context().to_string())
+                .unwrap_err()
+        });
+
+        let expected = "f.txt has a merge conflict; resolve it with your merge tool";
+        assert_eq!(refused, [expected, expected]);
+        assert_eq!(repo.index(), index);
+    }
+
+    #[test]
+    fn unstaging_files_together_restores_each_head_entry() {
+        let repo = TempRepo::new();
+        repo.write("d/m", "one\n");
+        repo.write("d/p", "file\n");
+        repo.write("d/r", "moved\n");
+        repo.commit_all();
+        let head = repo.index();
+        repo.write("d/m", "two\n");
+        std::fs::rename(repo.path().join("d/r"), repo.path().join("d/s")).unwrap();
+        std::fs::remove_file(repo.path().join("d/p")).unwrap();
+        repo.write("d/p/q", "now a directory\n");
+        repo.git(["add", "-A", "d"]);
+        let git = repo.repo();
+        let status = git.status().unwrap();
+        let files = status.files.iter().collect::<Vec<_>>();
+
+        git.unstage_files(&files).unwrap();
+
+        assert_eq!(
+            codes(&status),
+            [
+                ("d/m".to_owned(), "M", "."),
+                ("d/p".to_owned(), "D", "."),
+                ("d/p/q".to_owned(), "A", "."),
+                ("d/s".to_owned(), "R", ".")
+            ]
+        );
+        assert_eq!(repo.index(), head);
+    }
+
+    #[test]
+    fn staging_and_unstaging_more_paths_than_fit_in_arguments() {
+        let repo = TempRepo::new();
+        repo.write("README", "x\n");
+        repo.commit_all();
+        // About 1.2 MB of paths, above macOS's 1 MB ARG_MAX.
+        let name = "x".repeat(240);
+        (0..5000).for_each(|n| repo.write(format!("d/{n}{name}"), "x\n"));
+        let git = repo.repo();
+        let status = git.status().unwrap();
+        let files = status.files.iter().collect::<Vec<_>>();
+
+        git.stage_files(&files).unwrap();
+        let staged = git.status().unwrap();
+        git.unstage_files(&staged.files.iter().collect::<Vec<_>>())
+            .unwrap();
+
+        let all = |status: &Status| {
+            status
+                .files
+                .iter()
+                .map(|file| (file.staged.is_some(), file.unstaged.is_some()))
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(all(&staged), HashSet::from([(true, false)]));
+        assert_eq!(staged.files.len(), 5000);
+        assert_eq!(all(&git.status().unwrap()), HashSet::from([(false, true)]));
     }
 
     #[test]

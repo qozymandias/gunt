@@ -9,7 +9,7 @@ use std::{
 
 use rootcause::prelude::*;
 
-use super::{CommandExt, IndexWrite, Repo, diff::Side};
+use super::{CommandExt, IndexWrite, Repo, batches, diff::Side};
 
 /// The work tree's changes.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -83,16 +83,45 @@ impl Repo {
         // every directory on every refresh.
         command.args(["status", "--porcelain=v2", "-z", "--untracked-files=normal"]);
         let records = Status::records(&command.run(&[0])?)?;
-        let directories = records
+        let untracked = records
             .iter()
             .filter_map(|(_, unstaged)| unstaged.as_ref())
-            .filter(|entry| entry.is_untracked_directory())
+            .filter(|entry| entry.is_untracked_directory());
+        // Normal mode reports nothing under a path the index still holds as a file, though a directory is there.
+        let replaced = records
+            .iter()
+            .filter_map(|(_, unstaged)| unstaged.as_ref())
+            .filter(|entry| {
+                entry.change == Change::Deleted
+                    && std::fs::symlink_metadata(self.root().join(&entry.path))
+                        .is_ok_and(|metadata| metadata.is_dir())
+            });
+        let directories = untracked
+            .chain(replaced)
             .map(|entry| entry.path.as_path())
             .collect::<HashSet<_>>();
         let mut below = self.untracked_below(&directories)?;
-        let records = records
+        let mut records = records
             .into_iter()
-            .flat_map(|record| Status::expand(record, &mut below));
+            .flat_map(|record| Status::expand(record, &mut below))
+            .collect::<Vec<_>>();
+        if below.values().any(|paths| !paths.is_empty()) {
+            // Porcelain lists untracked paths after every other record, in byte order.
+            let start = records
+                .iter()
+                .position(|(staged, unstaged)| {
+                    staged.is_none()
+                        && unstaged
+                            .as_ref()
+                            .is_some_and(|entry| entry.change == Change::Untracked)
+                })
+                .unwrap_or(records.len());
+            records.extend(below.into_values().flatten().map(Status::untracked));
+            records[start..].sort_by(|(_, a), (_, b)| {
+                let a = a.as_ref().map(|entry| entry.path.as_os_str().as_bytes());
+                a.cmp(&b.as_ref().map(|entry| entry.path.as_os_str().as_bytes()))
+            });
+        }
         Ok(Status::from_records(records))
     }
 
@@ -108,22 +137,9 @@ impl Repo {
             let bytes = directory.as_os_str().as_bytes();
             OsStr::from_bytes(bytes.strip_suffix(b"/").unwrap_or(bytes))
         });
-        let batches = pathspecs.fold(
-            Vec::<(usize, Vec<&OsStr>)>::new(),
-            |mut batches, pathspec| {
-                match batches.last_mut() {
-                    Some((bytes, batch)) if *bytes + pathspec.len() < PATHSPEC_BYTES => {
-                        *bytes += pathspec.len() + 1;
-                        batch.push(pathspec);
-                    }
-                    _ => batches.push((pathspec.len() + 1, vec![pathspec])),
-                }
-                batches
-            },
-        );
-        let outputs = batches
+        let outputs = batches(pathspecs)
             .into_iter()
-            .map(|(_, batch)| {
+            .map(|batch| {
                 let mut command = self.git();
                 command
                     .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
@@ -151,9 +167,6 @@ impl Repo {
         Ok(below)
     }
 }
-
-/// Bytes of pathspecs given to one `ls-files`: well under macOS's 1 MiB ARG_MAX, which the environment shares.
-const PATHSPEC_BYTES: usize = 256 * 1024;
 
 /// A status record's staged and unstaged entries.
 type Record = (Option<Entry>, Option<Entry>);
@@ -187,17 +200,19 @@ impl Status {
                 .remove(&directory.path)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|path| {
-                    let entry = Entry {
-                        path,
-                        change: Change::Untracked,
-                        object: Object::File,
-                    };
-                    (None, Some(entry))
-                })
+                .map(Status::untracked)
                 .collect(),
             _ => vec![record],
         }
+    }
+
+    fn untracked(path: PathBuf) -> Record {
+        let entry = Entry {
+            path,
+            change: Change::Untracked,
+            object: Object::File,
+        };
+        (None, Some(entry))
     }
 
     fn from_records(records: impl IntoIterator<Item = Record>) -> Self {
@@ -320,6 +335,14 @@ impl Status {
 }
 
 impl Entry {
+    /// Where its content was before the change: a rename's or copy's source, else its own path.
+    pub fn old_path(&self) -> &Path {
+        match &self.change {
+            Change::Renamed { from } | Change::Copied { from } => from,
+            _ => &self.path,
+        }
+    }
+
     /// Whether git listed it as an untracked directory, as it does in normal mode for a directory of untracked
     /// files and in any mode for a nested repository.
     fn is_untracked_directory(&self) -> bool {
@@ -495,9 +518,12 @@ mod tests {
         repo.write(".gitignore", "*.log\n");
         repo.write("tracked/kept.txt", "1\n");
         repo.write("gone.txt", "1\n");
+        repo.write("left.txt", "1\n");
         repo.commit_all();
         repo.git(["rm", "-q", "gone.txt"]);
         repo.write("gone.txt/inside", "x\n");
+        std::fs::remove_file(repo.path().join("left.txt")).unwrap();
+        repo.write("left.txt/inside", "x\n");
         repo.write("root.txt", "x\n");
         repo.write("tracked/new.txt", "x\n");
         repo.write("u/a.txt", "x\n");

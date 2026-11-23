@@ -18,6 +18,7 @@ use crate::{
         diff::Side,
         status::{Change, Entry, File},
     },
+    paint::Snapshots,
 };
 
 /// A diff to read, as owned data so it can cross to the worker.
@@ -58,7 +59,11 @@ impl DiffJob {
                 entry,
             } => Diff::File {
                 path: None,
-                sections: vec![Section::new(None, repo.commit_diff(&base, &commit, &entry))],
+                sections: vec![Section::new(
+                    None,
+                    Snapshots::commit(&base, &commit, &entry),
+                    repo.commit_diff(&base, &commit, &entry),
+                )],
             },
         }
     }
@@ -68,28 +73,34 @@ impl DiffJob {
     /// call each.
     fn sections(repo: &Repo, pathspec: &Path, files: &[File]) -> Vec<Vec<Section>> {
         let (unstaged, staged) = (OnceCell::new(), OnceCell::new());
-        let section = |side, entry: &Entry| match (side, &entry.change) {
-            (Side::Unstaged, Change::Untracked) => {
-                Section::new(Some(side), repo.diff_untracked(&entry.path))
-            }
-            (side, Change::Renamed { from }) => {
-                Section::new(Some(side), repo.diff_rename(from, &entry.path, side))
-            }
-            (side, _) => {
-                let read = match side {
-                    Side::Unstaged => &unstaged,
-                    Side::Staged => &staged,
-                };
-                let diffs = read.get_or_init(|| {
-                    repo.diffs(pathspec, side)
-                        .map_err(|report| report.format_current_context().to_string())
-                });
-                match diffs {
-                    Ok(diffs) => Section::new(Some(side), diffs.of(&entry.path)),
-                    Err(message) => Section {
-                        side: Some(side),
-                        diff: Err(message.clone()),
-                    },
+        let section = |side, entry: &Entry| {
+            let snapshots = Snapshots::side(side, entry);
+            match (side, &entry.change) {
+                (Side::Unstaged, Change::Untracked) => {
+                    Section::new(Some(side), snapshots, repo.diff_untracked(&entry.path))
+                }
+                (side, Change::Renamed { from }) => Section::new(
+                    Some(side),
+                    snapshots,
+                    repo.diff_rename(from, &entry.path, side),
+                ),
+                (side, _) => {
+                    let read = match side {
+                        Side::Unstaged => &unstaged,
+                        Side::Staged => &staged,
+                    };
+                    let diffs = read.get_or_init(|| {
+                        repo.diffs(pathspec, side)
+                            .map_err(|report| report.format_current_context().to_string())
+                    });
+                    match diffs {
+                        Ok(diffs) => Section::new(Some(side), snapshots, diffs.of(&entry.path)),
+                        Err(message) => Section {
+                            side: Some(side),
+                            snapshots,
+                            diff: Err(message.clone()),
+                        },
+                    }
                 }
             }
         };
@@ -182,6 +193,7 @@ impl DiffLoader {
             path: None,
             sections: vec![Section {
                 side: None,
+                snapshots: Snapshots::default(),
                 diff: Err("the diff reader stopped; restart gzy to read diffs".to_owned()),
             }],
         }

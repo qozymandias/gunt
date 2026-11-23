@@ -28,6 +28,7 @@ impl App {
             .filter_map(|row| row.item(files))
             .collect::<Vec<_>>();
         let list = self.left_list(Focus::Files, title, items);
+        self.files.height = usize::from(Block::bordered().inner(area).height);
         frame.render_stateful_widget(list, area, &mut self.files.state);
     }
 

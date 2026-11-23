@@ -11,4 +11,4 @@ expression: terminal.backend()
 "┌ terminal ────────────────────────────┐"
 "│                                      │"
 "└──────────────────────────────────────┘"
-"j/k move  enter hunks/fold  e edit  spac"
+"j/k move  ^j/^k half page  enter hunks/f"

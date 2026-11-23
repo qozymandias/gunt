@@ -16,7 +16,7 @@ use nvim_rs::{
 use rootcause::prelude::*;
 use tokio::{
     process::{Child, ChildStdin},
-    runtime::Runtime,
+    runtime::{Handle, Runtime},
     sync::{Notify, watch},
     task::JoinHandle,
 };
@@ -27,7 +27,7 @@ use crate::version::Version;
 mod highlight;
 mod lsp;
 
-pub use highlight::{Highlight, Rgb, Span, Style};
+pub use highlight::{Highlight, Rgb, Span, Style, Theme};
 pub use lsp::{ClientState, LspClient, Task};
 
 const MINIMUM: Version = Version(0, 11);
@@ -90,6 +90,17 @@ impl Drop for Preparing {
     }
 }
 
+/// nvim being asked for its unsaved buffers. Dropping it stops waiting.
+#[must_use = "dropping it abandons the question"]
+pub struct Asking(JoinHandle<rootcause::Result<Vec<PathBuf>>>);
+
+impl Drop for Asking {
+    /// Aborted, so the task's handle on nvim's stdin goes with it and cannot hold up stopping nvim.
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Prepared {
     attach: Attach,
     /// Whether this ran the set-up.
@@ -139,6 +150,37 @@ pub struct Server {
     config: Config,
     /// `None` once stopped.
     session: Option<Session>,
+}
+
+/// Sends requests to one nvim from any thread outside the server's runtime. Once that nvim stops, or gzy's runtime
+/// shuts down, every request fails.
+#[derive(Clone)]
+pub struct Client {
+    nvim: Nvim,
+    runtime: Handle,
+}
+
+impl Client {
+    /// Runs Lua in nvim, where `args` are `...`.
+    #[tracing::instrument(name = "nvim_lua", skip_all, fields(code = %code))]
+    pub(crate) fn lua(&self, code: &str, args: Vec<Value>) -> rootcause::Result<Value> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        let nvim = self.nvim.clone();
+        let code = code.to_owned();
+        // Spawned rather than run with `Handle::block_on`, whose timer panics once the runtime has shut down; a
+        // task spawned then is dropped, with `reply`.
+        self.runtime.spawn(async move {
+            let call = tokio::time::timeout(REQUEST_TIMEOUT, nvim.exec_lua(&code, args)).await;
+            // Note: the send fails only once the caller has stopped waiting.
+            let _ = reply.send(call);
+        });
+        match answer.recv() {
+            Err(_) => bail!("nvim has stopped"),
+            Ok(Err(_)) => bail!("nvim did not answer within {}s", REQUEST_TIMEOUT.as_secs()),
+            Ok(Ok(Err(err))) => bail!("nvim: {err}"),
+            Ok(Ok(Ok(value))) => Ok(value),
+        }
+    }
 }
 
 struct Session {
@@ -276,6 +318,19 @@ impl Server {
         self.session.as_ref()?.child.id()
     }
 
+    /// Stops SIGINT ending gzy for the rest of its life. The terminal sends one for Ctrl-c outside raw mode, as in
+    /// the moments either side of handing it to nvim. A child started later gets the default back, since a caught
+    /// signal is reset to it in the child (POSIX `execve` and `posix_spawn`).
+    pub fn catch_interrupts(&self) -> rootcause::Result<()> {
+        let _runtime = self.runtime.enter();
+        // Note: tokio keeps its handler installed after the listener is dropped (tokio `signal::ctrl_c`, Caveats),
+        // which is all that is wanted: SIGINT has nothing to do in gzy.
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .map(drop)
+            .context("catching SIGINT")?;
+        Ok(())
+    }
+
     /// Waits up to `limit` for nvim to finish starting.
     #[tracing::instrument(skip_all)]
     pub fn wait_started(&mut self, limit: Duration) -> rootcause::Result<()> {
@@ -310,12 +365,53 @@ impl Server {
 
     /// Names of nvim's buffers with unsaved changes: absolute, or empty for an unnamed buffer.
     pub fn modified_buffers(&mut self) -> rootcause::Result<Vec<PathBuf>> {
+        let mut asking = self.ask_modified_buffers();
+        self.poll_modified_buffers(&mut asking, REQUEST_TIMEOUT)
+            .unwrap_or_else(|| {
+                Err(report!(
+                    "nvim did not answer within {}s",
+                    REQUEST_TIMEOUT.as_secs()
+                ))
+            })
+    }
+
+    /// Starts asking for `modified_buffers`. Unlike other requests it has no deadline, as nvim answers only once
+    /// its main loop is free; `poll_modified_buffers` waits on it.
+    pub fn ask_modified_buffers(&mut self) -> Asking {
         // Nothing can be edited before startup finishes, and an nvim that has exited holds nothing.
-        if !self.started() || !self.alive() {
-            return Ok(Vec::new());
-        }
-        let names = self.lua("return require('gzy').modified_buffers()", Vec::new())?;
-        Self::paths(names)
+        let nvim = (self.started() && self.alive())
+            .then(|| self.session.as_ref().map(|session| session.nvim.clone()))
+            .flatten();
+        let ask = async move {
+            let Some(nvim) = nvim else {
+                return Ok(Vec::new());
+            };
+            match nvim
+                .exec_lua("return require('gzy').modified_buffers()", Vec::new())
+                .await
+            {
+                Err(err) => bail!("nvim: {err}"),
+                Ok(names) => Self::paths(names),
+            }
+        };
+        Asking(
+            self.runtime
+                .spawn(ask.instrument(tracing::info_span!("modified_buffers"))),
+        )
+    }
+
+    /// The buffers `asking` gets, once nvim has answered within `limit`; a zero `limit` only checks. Once this has
+    /// returned `Some`, `asking` is spent.
+    pub fn poll_modified_buffers(
+        &mut self,
+        asking: &mut Asking,
+        limit: Duration,
+    ) -> Option<rootcause::Result<Vec<PathBuf>>> {
+        let joined = self
+            .runtime
+            .block_on(async { tokio::time::timeout(limit, &mut asking.0).await })
+            .ok()?;
+        Some(joined.unwrap_or_else(|err| Err(report!("asking nvim for unsaved buffers: {err}"))))
     }
 
     /// Starts getting a started nvim ready for a UI: on the first call, maps `<leader>gg` to `:detach` and installs
@@ -479,19 +575,19 @@ impl Server {
     }
 
     /// Runs Lua in nvim, where `args` are `...`.
-    #[tracing::instrument(name = "nvim_lua", skip_all, fields(code = %code))]
     pub(crate) fn lua(&mut self, code: &str, args: Vec<Value>) -> rootcause::Result<Value> {
+        self.client()?.lua(code, args)
+    }
+
+    /// A handle for requests to this nvim from another thread.
+    pub fn client(&self) -> rootcause::Result<Client> {
         let Some(session) = &self.session else {
             bail!("nvim has stopped");
         };
-        let call = async {
-            tokio::time::timeout(REQUEST_TIMEOUT, session.nvim.exec_lua(code, args)).await
-        };
-        match self.runtime.block_on(call) {
-            Err(_) => bail!("nvim did not answer within {}s", REQUEST_TIMEOUT.as_secs()),
-            Ok(Err(err)) => bail!("nvim: {err}"),
-            Ok(Ok(value)) => Ok(value),
-        }
+        Ok(Client {
+            nvim: session.nvim.clone(),
+            runtime: self.runtime.handle().clone(),
+        })
     }
 
     /// A Lua list of paths.
@@ -1334,6 +1430,29 @@ mod tests {
         let attach = prepare(&mut server, None);
 
         assert!(attach.is_ok(), "{:?}", attach.err());
+    }
+
+    #[test]
+    fn asking_a_busy_nvim_for_unsaved_buffers_waits_past_the_request_timeout_without_blocking() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        let busy = (REQUEST_TIMEOUT + Duration::from_secs(1)).as_millis();
+        server
+            .lua(
+                &format!("vim.schedule(function() vim.uv.sleep({busy}) end)"),
+                Vec::new(),
+            )
+            .unwrap();
+
+        let mut asking = server.ask_modified_buffers();
+        let while_busy = server.poll_modified_buffers(&mut asking, Duration::from_millis(200));
+        let answer = server.poll_modified_buffers(&mut asking, Duration::from_secs(30));
+
+        assert!(while_busy.is_none(), "{while_busy:?}");
+        assert_eq!(
+            answer.map(|buffers| buffers.map_err(|report| report.to_string())),
+            Some(Ok(Vec::new()))
+        );
     }
 
     #[test]

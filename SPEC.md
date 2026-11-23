@@ -94,16 +94,25 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   nvim's underline styles (curly, double, dotted, dashed) counts as an underline. On nvim 0.12 a capture is
   clipped to its tree's included regions, as 0.12's highlighter does; 0.11's highlighter clips only to the rows
   of the tree's root, and so does gzy there. Overlapping requested ranges are merged, so each span comes once.
-  Base colours (`Normal`) and `reverse` are not applied yet: an unset colour is the terminal's default. Plain
-  text when the filetype has no parser; gzy shows `no highlighter` for that file in the diff title so the
-  degradation is visible. The scratch buffer is created and wiped with every autocommand ignored, so no
-  plugin or LSP client attaches to it.
+  A span's unset colours resolve against `Normal`, which also fills the diff pane, and a `reverse` span is
+  drawn reversed by the terminal, as nvim's TUI asks it to. Plain text when the filetype has no parser; gzy
+  shows `no highlighter` in the diff title, or a directory's file header, so the degradation is visible. The
+  scratch buffer is created and wiped with every autocommand ignored, so no plugin or LSP client attaches to
+  it.
+- Highlighting runs on a worker thread after the diff is shown, which draws plain until its spans arrive. Only
+  lines whose snapshot holds them byte for byte as the diff shows them are highlighted (a clean/smudge filter,
+  or a change since the diff was read, leaves the rest plain). Spans are cached per (path, snapshot contents),
+  so re-selecting an unchanged file asks nvim only for lines not asked for before, and the same contents under
+  another filetype are highlighted afresh. The cache and colours are dropped on every return from nvim, where
+  the colourscheme or parsers may have changed. A failure leaves the diff plain and says why in the status
+  line. A highlight request in flight delays an `e` until nvim answers it.
 - Scope of "matches the editor": the treesitter layer under the user's colourscheme. LSP semantic tokens,
   legacy `:syntax` and other plugins' extmarks are not reproduced, so a config that relies on them will look
   different in gzy.
 - gzy then overlays diff colours: on added and deleted lines, the DiffAdd or DiffDelete background from the
-  user's colourscheme replaces the syntax background; foregrounds and attributes are kept. Truecolour
-  terminals only.
+  user's colourscheme replaces the syntax background across the whole row; foregrounds and attributes are
+  kept, and a reversed span takes the background as its foreground, so it still shows it once swapped.
+  Truecolour terminals only.
 
 **Server lifecycle**
 - One server per gzy process: `nvim --embed --headless` with the user's normal config, its RPC channel on
@@ -123,9 +132,11 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   (`<leader>gg`) is not then mistaken for the user's mapping.
 - Quitting gzy first asks the server for modified buffers. If any exist, gzy lists them and offers: return
   to nvim, write all, or discard and quit. Only then is the server stopped. A server that never finished
-  starting has had no `e`, so it holds no edits and is stopped without asking.
-- On panic or a signal the server exits without that check; unsaved edits are then recoverable only
-  through the user's swap files.
+  starting has had no `e`, so it holds no edits and is stopped without asking. The question has no deadline,
+  as for `e`: past a quarter of a second the status line says `nvim is busy - waiting to quit, Esc cancels`,
+  and Esc or Ctrl-c opens the prompt with `nvim is still busy - its unsaved buffers are unknown`.
+- On panic or a signal (but SIGINT, which gzy ignores once its TUI is up) the server exits without that
+  check; unsaved edits are then recoverable only through the user's swap files.
 - If the server dies unexpectedly, gzy restarts it on the next `e` and shows `nvim restarted - LSP cold`.
   Never a silent restart.
 - Startup checks `nvim --version` is at least 0.11 and fails with a clear message otherwise.
@@ -175,8 +186,11 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   so the shell never blocks on a full pty buffer and its output is on screen on return. A writer thread feeds
   it keys, so a program that is not reading its input cannot block gzy.
 - Focus: Tab cycles Files -> Log -> Terminal -> Files; BackTab reverses. Focusing the terminal
-  only highlights it: gzy keys (`q`, `e`, `r`, Ctrl-c, Tab) still act, `e` on the file last selected in a
-  list. Enter on the focused terminal enters input mode.
+  only highlights it: gzy keys (`q`, `e`, `r`, Tab) still act, `e` on the file last selected in a list.
+  Ctrl-c never quits gzy: on the focused terminal it enters input mode and goes to the shell, as it does in
+  input mode; it cancels the nvim waits above, and otherwise does nothing. Once the TUI is up gzy also
+  catches SIGINT and ignores it, as the terminal sends one for Ctrl-c in the moments around handing itself
+  to nvim; children it starts get the default back. Enter on the focused terminal enters input mode.
 - Input mode: every key goes to the shell, encoded as xterm sends it (Tab, `q`, Ctrl-c, arrows honouring
   the application cursor mode the program set, Alt as an Esc prefix). Esc Esc within 300ms leaves input
   mode and sends neither Esc. A single Esc is held until the next key (sent before it) or the 300ms deadline
@@ -239,6 +253,8 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   line; the file may have changed since the commit, so the line is where it was then. This is the one `e`
   that sets a cursor. Back from nvim, the same commit file and hunk stay selected; nothing is remapped, as
   the commit's diff cannot change. `e` on a commit row says `Enter to list the commit's files`.
+- `^j`/`^k` in the Files list, the log or a commit's files move the selection half the list's visible rows
+  (at least one), clamped to the list, and show the newly selected row's diff as `j`/`k` do.
 - Read-only: staging keys do nothing in the log or a commit's files.
 - A failing git command shows its error in the diff pane (for a file) or in place of the list (for the log or
   a commit's files), never a crash.
@@ -260,8 +276,9 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 - Hunk and line staging, in the focused diff pane: `space` stages the selected hunk of the unstaged section,
   or unstages one of the staged section; the cursor then stays at the same hunk index, clamped. `v` enters
   line mode with an anchor at the hunk's first changed line: j/k move a line cursor through the section,
-  across its hunks but never into the other section, and the range from anchor to cursor is shaded, the
-  cursor line reversed; `^d`/`^u` move the cursor half a page with the view, and the view always keeps the
+  across its hunks but never into the other section, and the range from anchor to cursor is shaded (nvim's
+  `Visual` background once highlighted, keeping the syntax colours), the cursor line's +/- sign reversed;
+  `^d`/`^u` move the cursor half a page with the view, and the view always keeps the
   cursor in sight, a resize included. `v` in line mode drops the anchor (or sets it at the cursor), so the
   cursor line alone is the selection; `space` stages or unstages the selected changed lines, then returns to
   hunk mode. Esc leaves line mode, then the diff. A commit's diff is refused (`a commit's diff cannot be
@@ -275,14 +292,18 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   keys, `e` at a commit's hunk) and the return from nvim wait for the selected row's diff first. Traced, the
   reads appear on the worker's thread.
 - `space`: a file with an unstaged change (untracked included) is staged in full; a file with only staged
-  changes is unstaged. A conflicted file is refused as before. Staging is `git add -A` over the file's path
-  alone (a staged rename's original path is in neither the index nor the worktree, its deletion already
-  staged, and `git add` fails on a pathspec matching nothing). Unstaging is `git reset -q` over the file's
-  index paths (its path, and a staged rename's original path). In both, each path is `:(literal)<path>`
-  followed by `:(exclude,literal)<path>/`: a pathspec also matches entries under a directory of that name
-  (an untracked `d/p/q` beside a deleted `d/p`, or `HEAD`'s source of a rename out of it), and the exclude
-  keeps them out (checked live with git 2.56.0). These commands run without `--literal-pathspecs`, which
-  turns the exclude off, and with `GIT_LITERAL_PATHSPECS` unset.
+  changes is unstaged. A conflicted file is refused as before, and so is an untracked nested repository.
+  Staging is `git add -A` over the file's path alone (a staged rename's original path is in neither the index
+  nor the worktree, its deletion already staged, and `git add` fails on a pathspec matching nothing), as
+  `:(literal)<path>` followed by `:(exclude,literal)<path>/`: a pathspec also matches entries under a
+  directory of that name (an untracked `d/p/q` beside a deleted `d/p`), and the exclude keeps them out
+  (checked live with git 2.56.0). A submodule or symlink gets no exclude: `sub/` excludes the submodule
+  itself, and git refuses a pathspec beyond a symlink. The
+  pathspecs go on stdin (`--pathspec-from-file=- --pathspec-file-nul`), without `--literal-pathspecs`, which
+  turns the exclude off, and with `GIT_LITERAL_PATHSPECS` unset. Unstaging uses exact paths, never
+  pathspecs: the file's index paths (its path, and a staged rename's original path) are read from `HEAD`
+  with `git ls-tree` and written in one `git update-index --index-info`, each restored to `HEAD`'s blob or
+  gitlink, or removed where `HEAD` has none.
 - A submodule's row stays red while its contents are modified or untracked: `space` can stage only its
   commit (the gitlink), and the rest is done inside the submodule (git-scm.com/docs/git-status: such content
   "cannot be added via git add in the superproject").
@@ -316,11 +337,14 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   collapses); `^d`/`^u` scroll.
 - `space` on a directory: decides once for the whole directory, then applies that to every file under it.
   When any file under it has an unstaged change, stages every file under it in one `git add -A`; otherwise
-  unstages every file under it in one `git reset -q`. The pathspecs are those a single file's `space` uses
-  for that operation, for every file under it. A fully staged file beside an unstaged one is therefore left
-  staged, not unstaged as its own `space` would. The directory itself is not a pathspec: it would also
-  reset the source of a rename out of the directory, listed elsewhere. With a merge conflict under it,
-  nothing changes and the status line names the first conflicted path, as `space` on that file would.
+  unstages every file under it in one `git update-index --index-info`. Each file gets the pathspecs or paths
+  a single file's `space` uses for that operation, except that a file with another selected file under its
+  path (a deleted `d/p` beside an untracked `d/p/q`) gets no exclude, and the files under it are left to its
+  pathspec: an exclude applies to the whole command, and git refuses a path beyond a symlink. A fully staged
+  file beside an unstaged one is therefore left staged, not unstaged as its own `space` would. The directory
+  itself is not a pathspec: it would also reset the source of a rename out of the directory, listed
+  elsewhere. With a merge conflict or an untracked nested repository under it, nothing changes and the
+  status line names the first such path, as `space` on that file would.
 - `e` on a directory row says `<dir>/ is a directory - select a file`; so does `e` from the terminal pane
   when the Files list was the last focused list and has a directory selected.
 
@@ -335,15 +359,18 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 - Terminal pane: portable-pty 0.9, vt100 0.16 (the version tui-term renders), tui-term 0.3 (ratatui widget
   over a `vt100::Screen`). Each vetted when added. Also used by the latency harness. Key encoding to xterm
   sequences is hand-rolled: none of these crates encodes input.
-- External: `git` >= 2.15 (porcelain v2 `-z`, and `GIT_OPTIONAL_LOCKS` so reads never take `index.lock`;
-  checked at startup), `nvim` >= 0.11. The exception is the status of a full refresh (`r`, back from nvim, out
+- External: `git` >= 2.25 (porcelain v2 `-z`, `GIT_OPTIONAL_LOCKS` so reads never take `index.lock`, and
+  `git add --pathspec-from-file`, which stages a directory of any size in one command; checked at startup),
+  `nvim` >= 0.11. The exception is the status of a full refresh (`r`, back from nvim, out
   of the terminal pane): it runs under git's default (or the user's own `GIT_OPTIONAL_LOCKS`), saving the stat
   data it refreshed, else every later status rehashes each file touched but unchanged since the index was last
   written. Measured: 3,000 such files, ~330ms per status before, ~16ms after. A git command the user runs at
   that instant can fail on `index.lock`. Status is read with `--untracked-files=normal`, so git's untracked
   cache (stored in that mode by default) is used. The untracked directories it reports are expanded with
   `git ls-files --others --exclude-standard`, batched under 256 KiB of pathspecs per call, giving the same
-  file list as `--untracked-files=all`.
+  file list as `--untracked-files=all`. So is each path whose file has an unstaged deletion and which is now
+  a directory: normal mode lists nothing under it (`d/p/q` under a deleted `d/p`), and `-uall` does. Such
+  files are put among the untracked ones in byte order, as `-uall` lists them.
 - Licence: MIT OR Apache-2.0.
 
 Git operations shell out to the `git` CLI so the user's config, hooks, filters, attributes and fsmonitor
@@ -540,7 +567,7 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
    - A directory's diff equals the concatenation of its files' diffs as each is shown alone, for a mix of
      modified, deleted, untracked, renamed-in, partly staged, binary and no-newline files.
    - `space` on a directory with an unstaged file leaves `git ls-files --stage` as `git add -A` of every file
-     under it; with none, as `git reset` of every file under it. It touches no index entry but theirs and
+     under it; with none, as unstaging each file under it alone. It touches no index entry but theirs and
      their rename sources (not `src/uix` beside `src/ui`, nor the source of a rename out of the directory),
      and changes nothing when one is conflicted.
    - `` ` `` toggles the list between tree and flat, keeping the selected file.

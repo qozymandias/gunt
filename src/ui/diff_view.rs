@@ -1,23 +1,32 @@
-//! The selected file's or directory's diff, as plain coloured text.
+//! The selected file's or directory's diff: plain coloured text, or highlighted as nvim draws it once nvim has.
 
-use std::{iter, ops::RangeInclusive, os::unix::ffi::OsStrExt};
+use std::{
+    iter,
+    ops::{Range, RangeInclusive},
+    os::unix::ffi::OsStrExt,
+};
 
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
-    text::{Line, Span},
-    widgets::{Block, Paragraph},
+    style::{Color, Modifier, Style},
+    text::{Line, Span, Text},
+    widgets::Block,
 };
 
-use super::sanitise;
+use super::{Sanitiser, sanitise};
 use crate::{
     app::{App, Diff, Focus, Pane, Section, Select},
     git::{
         diff::{Content, DiffLine, FileDiff, Hunk, LineKind, Newline, Side},
         status::{Change, Entry},
     },
+    nvim::{self, Rgb, Theme},
+    paint::SectionPaint,
 };
+
+/// A section's highlighting and the theme to draw it in.
+type Painted<'a> = Option<(&'a Theme, &'a SectionPaint)>;
 
 impl App {
     #[tracing::instrument(skip_all)]
@@ -33,10 +42,15 @@ impl App {
             }
             _ => None,
         };
+        let painted = |index: usize| {
+            let paint = self.paint.as_ref()?;
+            Some((&paint.theme, paint.sections.get(index)?))
+        };
         let rows = match &self.diff {
             Diff::File { sections, .. } => sections
                 .iter()
-                .scan(0, |first, section| {
+                .enumerate()
+                .scan(0, |first, (index, section)| {
                     let start = *first;
                     let local = self.hunk.checked_sub(start);
                     *first += section.hunks().len();
@@ -48,32 +62,50 @@ impl App {
                         section
                             .lead(self.entry_of(section), sections.len())
                             .into_iter()
-                            .chain(section.body(local, selected, marks.as_ref())),
+                            .chain(section.body(local, selected, marks.as_ref(), painted(index))),
                     )
                 })
                 .flatten()
                 .collect::<Vec<_>>(),
             Diff::Dir { files, .. } => files
                 .iter()
-                .flat_map(|(file, sections)| {
+                .scan(0, |first, (file, sections)| {
+                    let start = *first;
+                    *first += sections.len();
+                    Some((start, file, sections))
+                })
+                .flat_map(|(start, file, sections)| {
                     let mut header = file.code();
                     header.push(Span::raw(" "));
                     header.push(Span::styled(
                         sanitise(file.path.as_os_str().as_bytes()),
                         Style::new().bold(),
                     ));
-                    let diffs = sections.iter().flat_map(|section| {
-                        let entry = section.side.and_then(|side| file.side(side));
-                        section
-                            .lead(entry, sections.len())
-                            .into_iter()
-                            .chain(section.body(None, selected, None))
-                    });
+                    if self.unhighlighted(start..start + sections.len()) {
+                        header.push(Span::styled(" (no highlighter)", Style::new().dim()));
+                    }
+                    let diffs = sections
+                        .iter()
+                        .enumerate()
+                        .flat_map(move |(index, section)| {
+                            let entry = section.side.and_then(|side| file.side(side));
+                            section
+                                .lead(entry, sections.len())
+                                .into_iter()
+                                .chain(section.body(None, selected, None, painted(start + index)))
+                        });
                     iter::once(Line::from(header)).chain(diffs)
                 })
                 .collect(),
         };
-        let block = Block::bordered().title(title).border_style(border);
+        let base = self
+            .paint
+            .as_ref()
+            .map_or(Style::new(), |paint| paint.theme.base());
+        let block = Block::bordered()
+            .title(title)
+            .border_style(border)
+            .style(base);
         self.diff_height = usize::from(block.inner(area).height);
         self.diff_rows = rows.len();
         // A shorter pane, on resize, can leave the line cursor below the view.
@@ -82,13 +114,15 @@ impl App {
         self.diff_scroll = self
             .diff_scroll
             .min(self.diff_rows.saturating_sub(self.diff_height));
-        // Sliced here rather than with Paragraph::scroll, whose u16 offset cannot reach past row 65535.
         let visible = rows
             .into_iter()
             .skip(self.diff_scroll)
             .take(self.diff_height)
             .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(visible).block(block), area);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        // Text rather than Paragraph, which styles only a line's text: a changed line's background fills its row.
+        frame.render_widget(Text::from(visible), inner);
     }
 
     /// `<sides>: <path>` for a file, `<commit>: <path>` for an open commit's file, `<dir>/ (<n> files)` for a
@@ -123,12 +157,27 @@ impl App {
                 .map(|files| files.commit.short.clone()),
         };
         let path = sections.first().and_then(|section| self.entry_of(section));
+        let plain = match self.unhighlighted(0..sections.len()) {
+            true => " (no highlighter)",
+            false => "",
+        };
         match label.zip(path) {
             Some((label, entry)) => {
-                format!(" {label}: {} ", sanitise(entry.path.as_os_str().as_bytes()))
+                let path = sanitise(entry.path.as_os_str().as_bytes());
+                format!(" {label}: {path}{plain} ")
             }
             None => " Diff ".to_owned(),
         }
+    }
+
+    /// Whether the painted sections at `sections` include one whose filetype has no highlighter.
+    fn unhighlighted(&self, sections: Range<usize>) -> bool {
+        self.paint.as_ref().is_some_and(|paint| {
+            paint
+                .sections
+                .get(sections)
+                .is_some_and(|sections| sections.iter().any(|section| section.plain))
+        })
     }
 
     /// Scrolls the diff so the selected hunk's header is the top row; drawing clamps it to the last page.
@@ -168,7 +217,7 @@ impl App {
                     _ => None,
                 };
                 *first += count;
-                *above += lead + section.body(None, Style::new(), None).len();
+                *above += lead + section.body(None, Style::new(), None, None).len();
                 Some(row)
             })
             .flatten()
@@ -206,22 +255,31 @@ impl Section {
         header.into_iter().chain(origin).collect()
     }
 
-    /// The diff as rows with the header of its hunk `selected` drawn in `highlight` and a line selection's
-    /// `marks`, or why it failed.
+    /// The diff as rows with the header of its hunk `selected` drawn in `highlight`, a line selection's `marks`
+    /// and its highlighting, or why it failed.
     fn body(
         &self,
         selected: Option<usize>,
         highlight: Style,
         marks: Option<&Marks>,
+        painted: Painted,
     ) -> Vec<Line<'static>> {
         match &self.diff {
             Err(message) => message
                 .lines()
                 .map(|line| Line::styled(sanitise(line.as_bytes()), Style::new().red()))
                 .collect(),
-            Ok(diff) => diff.rows(selected, highlight, marks),
+            Ok(diff) => diff.rows(selected, highlight, marks, painted),
         }
     }
+}
+
+/// How a line selection marks a line.
+#[derive(Clone, Copy)]
+enum Mark {
+    Outside,
+    Range,
+    Cursor,
 }
 
 /// A line selection as one section draws it, in hunk and line positions within the section.
@@ -240,23 +298,24 @@ impl Marks {
         }
     }
 
-    /// How the line at `at` is marked: reversed under the cursor, shaded elsewhere in the range.
-    fn style(&self, at: (usize, usize)) -> Style {
+    fn mark(&self, at: (usize, usize)) -> Mark {
         match (at == self.cursor, self.range.contains(&at)) {
-            (true, _) => Style::new().reversed(),
-            (false, true) => Style::new().on_dark_gray(),
-            (false, false) => Style::new(),
+            (true, _) => Mark::Cursor,
+            (false, true) => Mark::Range,
+            (false, false) => Mark::Outside,
         }
     }
 }
 
 impl FileDiff {
-    /// The diff as rows, with hunk `selected`'s header drawn in `highlight` and a line selection's `marks`.
+    /// The diff as rows, with hunk `selected`'s header drawn in `highlight`, a line selection's `marks` and its
+    /// highlighting.
     fn rows(
         &self,
         selected: Option<usize>,
         highlight: Style,
         marks: Option<&Marks>,
+        painted: Painted,
     ) -> Vec<Line<'static>> {
         let dim = Style::new().dark_gray();
         let mode = self.mode.iter().map(|mode| {
@@ -284,9 +343,11 @@ impl FileDiff {
                             .iter()
                             .enumerate()
                             .flat_map(move |(line, diff_line)| {
-                                diff_line.rows(
-                                    marks.map_or(Style::new(), |marks| marks.style((index, line))),
-                                )
+                                let mark =
+                                    marks.map_or(Mark::Outside, |marks| marks.mark((index, line)));
+                                let painted =
+                                    painted.map(|(theme, paint)| (theme, paint.spans(diff_line)));
+                                diff_line.rows(mark, painted)
                             });
                     iter::once(header).chain(lines)
                 })
@@ -321,18 +382,126 @@ impl DiffLine {
         1 + usize::from(self.newline == Newline::Missing)
     }
 
-    /// The line, its own style patched with `mark`, then its missing-newline marker.
-    fn rows(&self, mark: Style) -> impl Iterator<Item = Line<'static>> {
-        let (prefix, style) = match self.kind {
-            LineKind::Context => (' ', Style::new()),
-            LineKind::Added => ('+', Style::new().green()),
-            LineKind::Removed => ('-', Style::new().red()),
+    /// The line, marked as `mark` says, then its missing-newline marker. Highlighted, it is drawn in the theme
+    /// with its spans' styles, a changed line on the diff background; a selected one is on `Visual`'s instead.
+    fn rows(
+        &self,
+        mark: Mark,
+        painted: Option<(&Theme, &[nvim::Span])>,
+    ) -> impl Iterator<Item = Line<'static>> {
+        let (sign, colour) = match self.kind {
+            LineKind::Context => (" ", None),
+            LineKind::Added => ("+", Some(Color::Green)),
+            LineKind::Removed => ("-", Some(Color::Red)),
         };
+        let sign_style = colour.map_or(Style::new(), |colour| Style::new().fg(colour));
+        let sign_style = match mark {
+            Mark::Cursor => sign_style.reversed(),
+            Mark::Outside | Mark::Range => sign_style,
+        };
+        let selected = matches!(mark, Mark::Range | Mark::Cursor);
         // A CRLF file would otherwise show a replacement character at the end of every line.
         let content = self.content.strip_suffix(b"\r").unwrap_or(&self.content);
-        let text = Line::styled(format!("{prefix}{}", sanitise(content)), style.patch(mark));
+        let text = match painted {
+            None => {
+                let line_style = colour.map_or(Style::new(), |colour| Style::new().fg(colour));
+                let line_style = match selected {
+                    true => line_style.on_dark_gray(),
+                    false => line_style,
+                };
+                Line::from(vec![
+                    Span::styled(sign, sign_style),
+                    Span::raw(sanitise(content)),
+                ])
+                .style(line_style)
+            }
+            Some((theme, spans)) => {
+                let background = match (selected, self.kind) {
+                    (true, _) => Some(theme.visual.map_or(Color::DarkGray, Color::from)),
+                    (false, LineKind::Added) => theme.added.map(Color::from),
+                    (false, LineKind::Removed) => theme.removed.map(Color::from),
+                    (false, LineKind::Context) => None,
+                };
+                let line_style = background.map_or(theme.base(), |bg| theme.base().bg(bg));
+                let mut sanitiser = Sanitiser::default();
+                let pieces = Self::pieces(content, spans).map(|(bytes, style)| {
+                    let style =
+                        style.map_or(Style::new(), |style| theme.resolve(style, background));
+                    Span::styled(sanitiser.push(&content[bytes]), style)
+                });
+                Line::from(
+                    iter::once(Span::styled(sign, sign_style))
+                        .chain(pieces)
+                        .collect::<Vec<_>>(),
+                )
+                .style(line_style)
+            }
+        };
         let marker = (self.newline == Newline::Missing)
             .then(|| Line::styled("\\ No newline at end of file", Style::new().dark_gray()));
         iter::once(text).chain(marker)
+    }
+
+    /// `content` cut at `spans`' byte columns, which are clamped to it: each piece with its span's style, or none
+    /// between spans.
+    fn pieces<'a>(
+        content: &[u8],
+        spans: &'a [nvim::Span],
+    ) -> impl Iterator<Item = (Range<usize>, Option<&'a nvim::Style>)> {
+        let len = content.len();
+        let tail = spans
+            .iter()
+            .map(|span| span.end.min(len))
+            .max()
+            .unwrap_or(0);
+        spans
+            .iter()
+            .scan(0, move |at, span| {
+                let start = span.start.min(len).max(*at);
+                let end = span.end.min(len).max(start);
+                let gap = (*at..start, None);
+                *at = end;
+                Some([gap, (start..end, Some(&span.style))])
+            })
+            .flatten()
+            .chain(iter::once((tail..len, None)))
+            .filter(|(bytes, _)| !bytes.is_empty())
+    }
+}
+
+impl Theme {
+    /// `Normal`.
+    fn base(&self) -> Style {
+        Style::new()
+            .fg(self.fg.map_or(Color::Reset, Color::from))
+            .bg(self.bg.map_or(Color::Reset, Color::from))
+    }
+
+    /// A span's `style` as drawn, unset colours `Normal`'s, with `background` in place of its own. Reversed, the
+    /// terminal swaps the colours, so `background` goes in the foreground.
+    fn resolve(&self, style: &nvim::Style, background: Option<Color>) -> Style {
+        let fg = style.fg.or(self.fg).map_or(Color::Reset, Color::from);
+        let bg = style.bg.or(self.bg).map_or(Color::Reset, Color::from);
+        let (fg, bg) = match (background, style.reverse) {
+            (None, _) => (fg, bg),
+            (Some(background), false) => (fg, background),
+            (Some(background), true) => (background, bg),
+        };
+        let modifiers = [
+            (style.bold, Modifier::BOLD),
+            (style.italic, Modifier::ITALIC),
+            (style.underline, Modifier::UNDERLINED),
+            (style.reverse, Modifier::REVERSED),
+        ]
+        .into_iter()
+        .filter(|(set, _)| *set)
+        .fold(Modifier::empty(), |all, (_, modifier)| all | modifier);
+        Style::new().fg(fg).bg(bg).add_modifier(modifiers)
+    }
+}
+
+impl From<Rgb> for Color {
+    fn from(Rgb(rgb): Rgb) -> Self {
+        Color::from_u32(rgb)
     }
 }

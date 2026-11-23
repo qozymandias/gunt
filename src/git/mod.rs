@@ -68,6 +68,39 @@ impl Repo {
         &self.root
     }
 
+    /// The blob `spec` names, such as `HEAD:path` or `:0:path`; `None` when it names nothing, or something other
+    /// than a blob, such as a submodule's commit.
+    #[tracing::instrument(skip_all)]
+    pub fn blob(&self, spec: &OsStr) -> rootcause::Result<Option<Vec<u8>>> {
+        // `--batch` reads one name per line, so a path with a newline in it cannot be asked for.
+        if spec.as_bytes().contains(&b'\n') {
+            return Ok(None);
+        }
+        let input = [spec.as_bytes(), b"\n"].concat();
+        // Note: one line fits the pipe's buffer, so feeding it whole cannot block on cat-file's output.
+        let output = self
+            .git()
+            .args(["cat-file", "--batch"])
+            .feed(&input, &[0])?;
+        let header_end = output.iter().position(|byte| *byte == b'\n');
+        let header = &output[..header_end.unwrap_or(output.len())];
+        // `<id> <type> <size>`, or `<spec> missing`, where the spec may hold spaces.
+        let fields = header.split(|byte| *byte == b' ').collect::<Vec<_>>();
+        let size = fields
+            .get(2)
+            .filter(|_| fields.len() == 3)
+            .and_then(|size| std::str::from_utf8(size).ok()?.parse::<usize>().ok());
+        match (fields.get(1), size, header_end) {
+            (Some(&b"blob"), Some(size), Some(end)) => match output.get(end + 1..end + 1 + size) {
+                Some(blob) => Ok(Some(blob.to_vec())),
+                None => bail!("git cat-file gave a blob shorter than its {size} bytes"),
+            },
+            (Some(_), Some(_), Some(_)) => Ok(None),
+            _ if header.ends_with(b" missing") => Ok(None),
+            _ => bail!("git cat-file answered {}", String::from_utf8_lossy(header)),
+        }
+    }
+
     /// A git command run in the root, with every pathspec taken literally so a selected path never expands as
     /// a glob or magic pathspec. Inherited variables that would override the flags gzy relies on are removed.
     fn git(&self) -> Command {
@@ -110,6 +143,31 @@ impl Repo {
     }
 }
 
+/// Bytes of pathspecs given to one git command: well under macOS's 1 MiB ARG_MAX, which the environment shares.
+const PATHSPEC_BYTES: usize = 256 * 1024;
+
+/// `pathspecs` split into runs that each fit in one command line, in order.
+fn batches<'a>(pathspecs: impl IntoIterator<Item = &'a OsStr>) -> Vec<Vec<&'a OsStr>> {
+    pathspecs
+        .into_iter()
+        .fold(
+            Vec::<(usize, Vec<&OsStr>)>::new(),
+            |mut batches, pathspec| {
+                match batches.last_mut() {
+                    Some((bytes, batch)) if *bytes + pathspec.len() < PATHSPEC_BYTES => {
+                        *bytes += pathspec.len() + 1;
+                        batch.push(pathspec);
+                    }
+                    _ => batches.push((pathspec.len() + 1, vec![pathspec])),
+                }
+                batches
+            },
+        )
+        .into_iter()
+        .map(|(_, batch)| batch)
+        .collect()
+}
+
 /// How a git command reads its pathspecs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pathspecs {
@@ -129,8 +187,9 @@ pub enum IndexWrite {
     Save,
 }
 
-/// GIT_OPTIONAL_LOCKS, which keeps status from taking index.lock, arrived in 2.15.
-const GIT_MINIMUM: Version = Version(2, 15);
+/// GIT_OPTIONAL_LOCKS, which keeps status from taking index.lock, arrived in 2.15; `git add --pathspec-from-file`,
+/// which stages a directory of any size in one command, in 2.25.
+const GIT_MINIMUM: Version = Version(2, 25);
 
 impl Version {
     /// Fails when the installed git is older than gzy supports.
@@ -248,9 +307,9 @@ mod tests {
     }
 
     #[test]
-    fn git_versions_from_2_15_are_supported() {
+    fn git_versions_from_2_25_are_supported() {
         let supported = [
-            &b"git version 2.15.0\n"[..],
+            &b"git version 2.25.0\n"[..],
             b"git version 2.56.0\n",
             b"git version 2.39.5 (Apple Git-154)\n",
             b"git version 2.45.1.windows.1\n",
@@ -263,12 +322,12 @@ mod tests {
     }
 
     #[test]
-    fn git_before_2_15_is_refused_by_name() {
-        let report = Version::check_git(b"git version 2.14.6\n").unwrap_err();
+    fn git_before_2_25_is_refused_by_name() {
+        let report = Version::check_git(b"git version 2.24.4\n").unwrap_err();
 
         assert_eq!(
             report.format_current_context().to_string(),
-            "gzy needs git 2.15 or newer, found 2.14"
+            "gzy needs git 2.25 or newer, found 2.24"
         );
     }
 

@@ -161,6 +161,16 @@ fn every_underline_style_is_an_underline_as_nvim_draws_it() {
 }
 
 #[test]
+fn a_reversed_group_is_reversed_as_nvim_draws_it() {
+    let colours = r#"
+        vim.api.nvim_set_hl(0, '@keyword.lua', { reverse = true, fg = '#112233' })
+        vim.api.nvim_set_hl(0, '@string.lua', { reverse = true })
+        vim.api.nvim_set_hl(0, '@comment.lua', { reverse = true, nocombine = true })
+    "#;
+    assert_draws_like_nvim("fixture.lua", LUA, colours);
+}
+
+#[test]
 fn an_offset_capture_in_an_injection_is_drawn_only_on_its_rows_as_nvim_draws_it() {
     // The comment's highlight reaches two rows down, past the fenced block's last row.
     let colours = "vim.treesitter.query.set('lua', 'highlights', '((comment) @comment (#offset! @comment 0 0 2 0))')";
