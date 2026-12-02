@@ -3,6 +3,12 @@ name = "gunt"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+description = "A lazygit-style terminal git UI that keeps a warm nvim server and hands off to it for editing"
+repository = "https://github.com/qozymandias/gunt"
+keywords = ["git", "tui", "neovim", "lazygit", "terminal"]
+categories = ["command-line-utilities", "development-tools"]
+publish = ["crates-io"]
+include = ["src/**/*", "Cargo.lock", "LICENSE-APACHE", "LICENSE-MIT"]
 
 [dependencies]
 crossterm = "0.29"
