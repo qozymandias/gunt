@@ -1,5 +1,5 @@
 //! The terminal pane's shell: a login shell on a pty, its output parsed into a screen by a reader thread so it
-//! never blocks on a full pty, even while gzy is suspended in nvim.
+//! never blocks on a full pty, even while gunt is suspended in nvim.
 
 use std::{
     io::{ErrorKind, Read, Write},
@@ -96,7 +96,7 @@ impl Shell {
         shared: Arc<Shared>,
     ) -> rootcause::Result<()> {
         std::thread::Builder::new()
-            .name("gzy-shell-reader".into())
+            .name("gunt-shell-reader".into())
             .spawn(move || {
                 let mut buf = [0; 8192];
                 loop {
@@ -125,7 +125,7 @@ impl Shell {
         // About a long paste's worth of keys; bounds the memory a program that is not reading can tie up.
         let (input, queued) = mpsc::sync_channel(1 << 16);
         std::thread::Builder::new()
-            .name("gzy-shell-writer".into())
+            .name("gunt-shell-writer".into())
             .spawn(move || {
                 let written = queued.iter().try_for_each(|bytes: Vec<u8>| {
                     writer.write_all(&bytes).and_then(|()| writer.flush())
@@ -516,8 +516,8 @@ mod tests {
     #[test]
     fn shell_output_reaches_the_screen_without_the_caller_reading_it() {
         let mut shell = sh();
-        shell.write(b"echo gzy-$((40 + 2))\n").unwrap();
-        shell.wait_for_screen("gzy-42");
+        shell.write(b"echo gunt-$((40 + 2))\n").unwrap();
+        shell.wait_for_screen("gunt-42");
         assert!(shell.take_output());
         assert!(!shell.take_output());
     }

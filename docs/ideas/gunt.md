@@ -1,4 +1,4 @@
-# gzy
+# gunt
 
 ## Problem Statement
 
@@ -8,10 +8,10 @@ colours matching the editor?
 ## Recommended Direction
 
 A Rust TUI (ratatui) owns one persistent, hidden nvim server (`--listen`) for the session. That server loads
-the user's own config, so LSP, colourscheme and treesitter are theirs unchanged. gzy drives it over
+the user's own config, so LSP, colourscheme and treesitter are theirs unchanged. gunt drives it over
 msgpack-RPC.
 
-- `e` suspends the TUI and runs `nvim --remote-ui --server <sock>` at the hunk's line. A key that gzy maps
+- `e` suspends the TUI and runs `nvim --remote-ui --server <sock>` at the hunk's line. A key that gunt maps
   over RPC at startup runs `:detach`; the TUI resumes on the hunk containing nvim's cursor.
 - Diff lines are highlighted by that same nvim (treesitter captures resolved through the user's
   colourscheme), so the git view matches the editor's treesitter layer and needs no bundled grammars.
@@ -31,7 +31,7 @@ fast standalone TUI.
       cmdline abbreviation). Test against popular configs.
 - [ ] Deleted lines highlight correctly by loading the old blob into a scratch buffer. Test with injections
       (Markdown fenced code).
-- [ ] gzy's composed treesitter spans match what nvim renders (checked against an RGB test UI's
+- [ ] gunt's composed treesitter spans match what nvim renders (checked against an RGB test UI's
       `hl_attr_define` cells). Spike showed captures are retrievable in 0.28ms for a small Lua file;
       compare on 3 colourschemes.
 - [x] Minimum nvim version: 0.11 (`:detach` added in 0.11 per `news-0.11.txt`; `--remote-ui` in 0.9).

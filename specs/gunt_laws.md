@@ -1,4 +1,4 @@
-# gzy laws
+# gunt laws
 
 Rules that hold for every input. Each is checked by a property test that names its ID, run against real
 `git` in a temp repository (`src/git/patch/laws.rs`).

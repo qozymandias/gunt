@@ -1,4 +1,4 @@
-//! Version checks for the programs gzy drives.
+//! Version checks for the programs gunt drives.
 
 use rootcause::bail;
 
@@ -26,7 +26,7 @@ impl Version {
     pub(crate) fn require(self, program: &str, minimum: Self) -> rootcause::Result<()> {
         if self < minimum {
             bail!(
-                "gzy needs {program} {}.{} or newer, found {}.{}",
+                "gunt needs {program} {}.{} or newer, found {}.{}",
                 minimum.0,
                 minimum.1,
                 self.0,

@@ -10,8 +10,8 @@ use std::{
 use portable_pty::CommandBuilder;
 use ratatui::{
     DefaultTerminal,
-    crossterm::event::{self, KeyCode, KeyEvent, KeyModifiers},
-    layout::Size,
+    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    layout::{Rect, Size},
     widgets::ListState,
 };
 use rootcause::prelude::*;
@@ -89,7 +89,7 @@ pub(crate) enum Focus {
     Log,
 }
 
-/// The Files list's selected row, and the directories collapsed in it.
+/// A file list's selected row, and the directories collapsed in it: the Files list, or an open commit's files.
 #[derive(Default)]
 pub(crate) struct FileList {
     pub(crate) state: ListState,
@@ -112,6 +112,71 @@ impl FileList {
             self.collapsed.insert(path);
         }
     }
+
+    /// The visible rows of `files`, the list's files, in `view`.
+    pub(crate) fn rows(&self, view: View, files: &[impl AsRef<Path>]) -> Vec<Row> {
+        view.rows(files, &self.collapsed)
+    }
+
+    fn selected_row(&self, view: View, files: &[impl AsRef<Path>]) -> Option<Row> {
+        self.rows(view, files)
+            .into_iter()
+            .nth(self.state.selected()?)
+    }
+
+    /// The selected row, as a key that finds it again.
+    fn selected_key(&self, view: View, files: &[impl AsRef<Path>]) -> Option<Key> {
+        self.selected_row(view, files)?.key(files)
+    }
+
+    /// Selects `key`'s row where it is a row, else the row at `index` clamped to the list.
+    fn reselect(&mut self, view: View, files: &[impl AsRef<Path>], key: Option<Key>, index: usize) {
+        let rows = self.rows(view, files);
+        let found = key.and_then(|key| {
+            rows.iter()
+                .position(|row| row.key(files).as_ref() == Some(&key))
+        });
+        let selected = (!rows.is_empty()).then(|| found.unwrap_or(index.min(rows.len() - 1)));
+        self.state.select(selected);
+    }
+
+    /// Moves from `from` to the other view keeping the selected file. A selected directory gives way to its first
+    /// file in tree order, and a file's collapsed directories expand.
+    fn switch_view(&mut self, from: View, files: &[impl AsRef<Path>]) {
+        let index = self.state.selected().unwrap_or(0);
+        let key = match self.selected_key(from, files) {
+            Some(Key::Dir(path)) => Self::first_file(files, &path),
+            key => key,
+        };
+        let to = from.other();
+        if let (View::Tree, Some(Key::File(path))) = (to, &key) {
+            self.expand_to(path);
+        }
+        self.reselect(to, files, key, index);
+    }
+
+    /// The first file under the directory at `dir` in the fully expanded tree.
+    fn first_file(files: &[impl AsRef<Path>], dir: &Path) -> Option<Key> {
+        let rows = View::Tree.rows(files, &HashSet::new());
+        rows.iter()
+            .skip_while(|row| row.key(files) != Some(Key::Dir(dir.to_owned())))
+            .find(|row| matches!(row.node, Node::File(_)))?
+            .key(files)
+    }
+
+    /// `files`' files under the directory at `dir`, collapsed ones too, in tree order. A file may share a
+    /// directory's path, and is not under it.
+    fn files_under<'a, T: AsRef<Path>>(files: &'a [T], dir: &Path) -> Vec<&'a T> {
+        View::Tree
+            .rows(files, &HashSet::new())
+            .into_iter()
+            .filter_map(|row| match row.node {
+                Node::File(index) => files.get(index),
+                Node::Dir { .. } => None,
+            })
+            .filter(|file| file.as_ref() != dir && file.as_ref().starts_with(dir))
+            .collect()
+    }
 }
 
 /// The log list: `HEAD`'s commits as far as read, or why they could not be.
@@ -130,22 +195,52 @@ pub(crate) struct CommitFiles {
     pub(crate) commit: Commit,
     /// The files, or why they could not be read.
     pub(crate) changes: Result<Changes, String>,
-    pub(crate) state: ListState,
+    pub(crate) list: FileList,
 }
 
 impl CommitFiles {
-    pub(crate) fn selected(&self) -> Option<&Entry> {
-        let changes = self.changes.as_ref().ok()?;
-        changes.files.get(self.state.selected()?)
+    /// The files listed; none when they could not be read.
+    pub(crate) fn entries(&self) -> &[Entry] {
+        self.changes
+            .as_ref()
+            .map_or(&[], |changes| changes.files.as_slice())
     }
 
-    /// The selected file's diff to read; `None` when no file is selected.
-    fn diff_job(&self) -> Option<DiffJob> {
+    pub(crate) fn rows(&self, view: View) -> Vec<Row> {
+        self.list.rows(view, self.entries())
+    }
+
+    pub(crate) fn selected_row(&self, view: View) -> Option<Row> {
+        self.list.selected_row(view, self.entries())
+    }
+
+    /// The selected file; `None` on a directory.
+    pub(crate) fn selected(&self, view: View) -> Option<&Entry> {
+        match self.selected_row(view)?.node {
+            Node::File(index) => self.entries().get(index),
+            Node::Dir { .. } => None,
+        }
+    }
+
+    /// The selected row's diff to read; `None` when no row is selected.
+    fn diff_job(&self, view: View) -> Option<DiffJob> {
         let changes = self.changes.as_ref().ok()?;
-        Some(DiffJob::Commit {
-            base: changes.base.clone(),
-            commit: self.commit.id.clone(),
-            entry: self.selected()?.clone(),
+        let (base, commit) = (changes.base.clone(), self.commit.id.clone());
+        Some(match self.selected_row(view)?.node {
+            Node::Dir { path, .. } => DiffJob::CommitDir {
+                base,
+                commit,
+                entries: FileList::files_under(self.entries(), &path)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+                path,
+            },
+            Node::File(index) => DiffJob::Commit {
+                base,
+                commit,
+                entry: self.entries().get(index)?.clone(),
+            },
         })
     }
 }
@@ -163,8 +258,32 @@ pub(crate) enum Diff {
     /// Each file under the selected directory, collapsed ones too, in tree order, with its sections.
     Dir {
         path: PathBuf,
-        files: Vec<(File, Vec<Section>)>,
+        files: Vec<(DirFile, Vec<Section>)>,
     },
+}
+
+/// A file in a directory's diff: a worktree file, or an open commit's.
+#[derive(Debug)]
+pub(crate) enum DirFile {
+    Worktree(File),
+    Commit(Entry),
+}
+
+impl DirFile {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Worktree(file) => &file.path,
+            Self::Commit(entry) => &entry.path,
+        }
+    }
+
+    /// The entry `section`, one of its sections, diffs.
+    pub(crate) fn entry(&self, section: &Section) -> Option<&Entry> {
+        match self {
+            Self::Worktree(file) => file.side(section.side?),
+            Self::Commit(entry) => Some(entry),
+        }
+    }
 }
 
 impl Diff {
@@ -277,8 +396,8 @@ impl Select {
 /// Who gets the keys while the terminal pane is focused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keys {
-    /// gzy, as in the other panes; Enter hands them to the shell.
-    Gzy,
+    /// gunt, as in the other panes; Enter hands them to the shell.
+    Gunt,
     /// The shell, until Esc Esc.
     Shell,
     /// The shell, with an Esc pressed at this instant held back until it is clear whether a second one follows.
@@ -286,7 +405,7 @@ pub(crate) enum Keys {
 }
 
 impl Pane {
-    /// Whether keys go to the shell rather than to gzy.
+    /// Whether keys go to the shell rather than to gunt.
     pub(crate) fn is_typing(self) -> bool {
         matches!(self, Self::Terminal(Keys::Shell | Keys::ShellHoldingEsc(_)))
     }
@@ -310,7 +429,7 @@ pub enum Flow {
 
 impl App {
     /// Starts `shell_command` in the terminal pane. A shell that fails to start leaves the pane showing why;
-    /// the rest of gzy works without it.
+    /// the rest of gunt works without it.
     #[tracing::instrument(skip_all)]
     pub fn new(
         repo: Repo,
@@ -366,9 +485,15 @@ impl App {
         self.draw(terminal)?;
         loop {
             let flow = if event::poll(FRAME)? {
-                match event::read()?.as_key_press_event() {
-                    Some(key) => self.handle(key),
-                    None => Flow::Continue,
+                match event::read()? {
+                    // The viewport is fixed, so the terminal never asks for its size on its own.
+                    Event::Resize(width, height) => {
+                        terminal.resize(Rect::new(0, 0, width, height))?;
+                        Flow::Continue
+                    }
+                    event => event
+                        .as_key_press_event()
+                        .map_or(Flow::Continue, |key| self.handle(key)),
                 }
             } else {
                 let exited = self.tick(Instant::now());
@@ -458,7 +583,11 @@ impl App {
             (Pane::Files, KeyCode::Enter) => self.enter(),
             (Pane::Files, KeyCode::Esc) if self.focus == Focus::Log => self.close_commit(),
             (Pane::Files, KeyCode::Char(' ')) => self.toggle_stage(),
-            (Pane::Files, KeyCode::Char('`')) if self.focus != Focus::Log => self.toggle_view(),
+            (Pane::Files, KeyCode::Char('`'))
+                if self.focus == Focus::Files || self.log.files.is_some() =>
+            {
+                self.toggle_view()
+            }
             (Pane::Diff(Select::Hunks), KeyCode::Char('j') | KeyCode::Down) => self.move_hunk(1),
             (Pane::Diff(Select::Hunks), KeyCode::Char('k') | KeyCode::Up) => self.move_hunk(-1),
             (Pane::Diff(Select::Lines { .. }), KeyCode::Char('j') | KeyCode::Down) => {
@@ -490,7 +619,7 @@ impl App {
 
     /// Hands the keys to the shell, first starting a new one if it exited or never started.
     fn type_in_shell(&mut self) {
-        // The shell may have exited since the last idle tick, for instance while gzy was suspended in nvim.
+        // The shell may have exited since the last idle tick, for instance while gunt was suspended in nvim.
         self.reap_shell();
         if self.shell.is_err() {
             self.shell = Self::spawn_shell(&self.shell_command, self.shell_size);
@@ -554,7 +683,7 @@ impl App {
         true
     }
 
-    /// Replaces a shell that exited, or whose pty stopped taking input, with why, giving the keys back to gzy.
+    /// Replaces a shell that exited, or whose pty stopped taking input, with why, giving the keys back to gunt.
     /// Returns whether it was replaced.
     fn reap_shell(&mut self) -> bool {
         let Ok(shell) = &mut self.shell else {
@@ -575,12 +704,12 @@ impl App {
         };
         self.shell = Err(format!("shell exited ({status}) - Enter to restart"));
         if self.pane.is_typing() {
-            self.pane = Pane::Terminal(Keys::Gzy);
+            self.pane = Pane::Terminal(Keys::Gunt);
         }
         true
     }
 
-    /// In input mode: Esc Esc gives the keys back to gzy and refreshes, a single Esc waits for the key after it,
+    /// In input mode: Esc Esc gives the keys back to gunt and refreshes, a single Esc waits for the key after it,
     /// and everything else goes to the shell. A key that finds the shell gone is dropped.
     fn type_key(&mut self, key: KeyEvent, now: Instant) {
         self.tick(now);
@@ -590,7 +719,7 @@ impl App {
         let esc = key.code == KeyCode::Esc && key.modifiers.is_empty();
         match (self.pane, esc) {
             (Pane::Terminal(Keys::ShellHoldingEsc(_)), true) => {
-                self.pane = Pane::Terminal(Keys::Gzy);
+                self.pane = Pane::Terminal(Keys::Gunt);
                 self.refresh();
             }
             (Pane::Terminal(Keys::ShellHoldingEsc(_)), false) => {
@@ -658,7 +787,7 @@ impl App {
 
     /// The Files list's visible rows.
     pub(crate) fn rows(&self) -> Vec<Row> {
-        self.view.rows(&self.status.files, &self.files.collapsed)
+        self.files.rows(self.view, &self.status.files)
     }
 
     /// The Files list's selected row; `None` in the log.
@@ -666,8 +795,7 @@ impl App {
         if self.focus != Focus::Files {
             return None;
         }
-        let index = self.files.state.selected()?;
-        self.rows().into_iter().nth(index)
+        self.files.selected_row(self.view, &self.status.files)
     }
 
     /// The Files list's selected file; `None` in the log or on a directory.
@@ -680,19 +808,13 @@ impl App {
 
     /// The Files list's selected row, as a key that finds it again.
     pub(crate) fn selected_key(&self) -> Option<Key> {
-        let index = self.files.state.selected()?;
-        self.rows().get(index)?.key(&self.status.files)
+        self.files.selected_key(self.view, &self.status.files)
     }
 
-    /// Selects `key`'s row where it is a row, else the row at `index` clamped to the list.
+    /// Selects `key`'s row in the Files list where it is a row, else the row at `index` clamped to the list.
     fn reselect(&mut self, key: Option<Key>, index: usize) {
-        let rows = self.rows();
-        let found = key.and_then(|key| {
-            rows.iter()
-                .position(|row| row.key(&self.status.files).as_ref() == Some(&key))
-        });
-        let selected = (!rows.is_empty()).then(|| found.unwrap_or(index.min(rows.len() - 1)));
-        self.files.state.select(selected);
+        self.files
+            .reselect(self.view, &self.status.files, key, index);
     }
 
     /// The row of the file at `path`, expanding its collapsed directories first.
@@ -704,33 +826,19 @@ impl App {
             .position(|row| row.key(&self.status.files) == key)
     }
 
-    /// Switches the Files list between tree and flat, keeping the selected file. A selected directory gives way
-    /// to its first file in tree order, and a file's collapsed directories expand.
+    /// Switches the Files list and an open commit's files between tree and flat, each keeping its selected file.
     fn toggle_view(&mut self) {
-        let index = self.files.state.selected().unwrap_or(0);
-        let key = match self.selected_key() {
-            Some(Key::Dir(path)) => self.first_file(&path),
-            key => key,
-        };
-        self.view = match self.view {
-            View::Tree => View::Flat,
-            View::Flat => View::Tree,
-        };
-        if let (View::Tree, Some(Key::File(path))) = (self.view, &key) {
-            self.files.expand_to(path);
+        self.files.switch_view(self.view, &self.status.files);
+        if let Some(files) = &mut self.log.files {
+            // Note: the fields are borrowed apart because `entries()` would borrow all of `files`.
+            let entries = files
+                .changes
+                .as_ref()
+                .map_or(&[][..], |changes| &changes.files);
+            files.list.switch_view(self.view, entries);
         }
-        self.reselect(key, index);
+        self.view = self.view.other();
         self.reload_diff();
-    }
-
-    /// The first file under the directory at `dir` in the fully expanded tree.
-    fn first_file(&self, dir: &std::path::Path) -> Option<Key> {
-        let files = &self.status.files;
-        let rows = View::Tree.rows(files, &HashSet::new());
-        rows.iter()
-            .skip_while(|row| row.key(files) != Some(Key::Dir(dir.to_owned())))
-            .find(|row| matches!(row.node, Node::File(_)))?
-            .key(files)
     }
 
     /// The selected commit in the log.
@@ -739,21 +847,35 @@ impl App {
         history.commits().get(self.log.state.selected()?)
     }
 
-    /// The selected file of the open commit.
+    /// The selected file of the open commit; `None` on a directory.
     pub(crate) fn commit_file(&self) -> Option<&Entry> {
-        self.log.files.as_ref()?.selected()
+        self.log.files.as_ref()?.selected(self.view)
     }
 
-    /// Lists the selected commit's files in place of the log; in any other list, selects the diff's hunks.
+    /// The open commit's selected row.
+    pub(crate) fn commit_row(&self) -> Option<Row> {
+        self.log.files.as_ref()?.selected_row(self.view)
+    }
+
+    /// Lists the selected commit's files in place of the log; on a directory row, collapses or expands it; on a
+    /// file, selects the diff's hunks.
     #[tracing::instrument(skip_all)]
     fn enter(&mut self) {
-        let commit = match (self.focus, &self.log.files) {
-            (Focus::Log, None) => self.selected_commit().cloned(),
+        let commit = match (self.focus, self.log.files.is_some()) {
+            (Focus::Log, false) => self.selected_commit().cloned(),
             (Focus::Files, _) => match self.selected_row().map(|row| row.node) {
                 Some(Node::Dir { path, .. }) => return self.files.toggle(path),
                 _ => return self.focus_diff(),
             },
-            _ => return self.focus_diff(),
+            (Focus::Log, true) => match self.commit_row().map(|row| row.node) {
+                Some(Node::Dir { path, .. }) => {
+                    if let Some(files) = &mut self.log.files {
+                        files.list.toggle(path);
+                    }
+                    return;
+                }
+                _ => return self.focus_diff(),
+            },
         };
         let Some(commit) = commit else {
             return;
@@ -768,7 +890,10 @@ impl App {
         self.log.files = Some(CommitFiles {
             commit,
             changes,
-            state: ListState::default().with_selected((!empty).then_some(0)),
+            list: FileList {
+                state: ListState::default().with_selected((!empty).then_some(0)),
+                ..FileList::default()
+            },
         });
         self.reload_diff();
     }
@@ -789,11 +914,8 @@ impl App {
                 }
             }
             (Focus::Log, Some(files)) => {
-                let len = files
-                    .changes
-                    .as_ref()
-                    .map_or(0, |changes| changes.files.len());
-                if Self::step(&mut files.state, len, delta) {
+                let len = files.rows(self.view).len();
+                if Self::step(&mut files.list.state, len, delta) {
                     self.reload_diff();
                 }
             }
@@ -803,9 +925,10 @@ impl App {
 
     /// Half the rows the focused list showed at the last draw, at least one.
     fn half_list(&self) -> usize {
-        let height = match self.focus {
-            Focus::Files => self.files.height,
-            Focus::Log => self.log.height,
+        let height = match (self.focus, &self.log.files) {
+            (Focus::Files, _) => self.files.height,
+            (Focus::Log, Some(files)) => files.list.height,
+            (Focus::Log, None) => self.log.height,
         };
         (height / 2).max(1)
     }
@@ -855,13 +978,17 @@ impl App {
 
     /// Tab order: Files list, log, terminal.
     fn cycle_pane(&mut self, cycle: Cycle) {
+        let open = self.log.files.is_some();
         let (pane, focus) = match (cycle, self.pane, self.focus) {
+            // The Files list is hidden behind an open commit's files, so the ring skips it.
+            (_, Pane::Terminal(_), _) if open => (Pane::Files, Focus::Log),
+            _ if open => (Pane::Terminal(Keys::Gunt), Focus::Log),
             (Cycle::Next, Pane::Terminal(_), _) => (Pane::Files, Focus::Files),
             (Cycle::Next, _, Focus::Files) => (Pane::Files, Focus::Log),
-            (Cycle::Next, _, Focus::Log) => (Pane::Terminal(Keys::Gzy), Focus::Log),
+            (Cycle::Next, _, Focus::Log) => (Pane::Terminal(Keys::Gunt), Focus::Log),
             (Cycle::Previous, Pane::Terminal(_), _) => (Pane::Files, Focus::Log),
             (Cycle::Previous, _, Focus::Log) => (Pane::Files, Focus::Files),
-            (Cycle::Previous, _, Focus::Files) => (Pane::Terminal(Keys::Gzy), Focus::Files),
+            (Cycle::Previous, _, Focus::Files) => (Pane::Terminal(Keys::Gunt), Focus::Files),
         };
         self.pane = pane;
         if focus != self.focus {
@@ -1112,7 +1239,7 @@ impl App {
                 None => return,
             },
             Node::Dir { path, .. } => {
-                let files = self.files_under(&path);
+                let files = FileList::files_under(&self.status.files, &path);
                 match files.iter().any(|file| file.unstaged.is_some()) {
                     true => self.repo.stage_files(&files),
                     false => self.repo.unstage_files(&files),
@@ -1129,7 +1256,7 @@ impl App {
 
     /// Re-reads status and the log, keeping each list on the same file or commit where it still exists. On a
     /// status failure the last status stays on screen and the status line says why. Status saves what it
-    /// refreshed into the index, as these refreshes follow edits made outside gzy.
+    /// refreshed into the index, as these refreshes follow edits made outside gunt.
     #[tracing::instrument(skip_all)]
     pub(crate) fn refresh(&mut self) {
         self.refresh_log();
@@ -1154,25 +1281,27 @@ impl App {
     }
 
     /// Re-reads the log from the current `HEAD`, as many pages as were read, and one more if the selected
-    /// commit is not among them. The selected commit stays selected, else the top one is. An unmoved `HEAD`
-    /// keeps the history already read.
+    /// commit is not among them. The selected commit stays selected, else the top one is. An unmoved `HEAD` and
+    /// unmoved refs keep the history already read.
     #[tracing::instrument(skip_all)]
     fn refresh_log(&mut self) {
         let head = self.repo.head();
-        if let (Ok(head), Ok(history)) = (&head, &self.log.history)
+        let refs = self.repo.refs();
+        if let (Ok(head), Ok(refs), Ok(history)) = (&head, &refs, &self.log.history)
             && history.head() == head.as_deref()
+            && history.refs() == refs
         {
             return;
         }
         let selected = self.selected_commit().map(|commit| commit.id.clone());
         let pages = self.log.history.as_ref().map_or(1, History::pages);
-        let history = head.and_then(|head| History::read_at(&self.repo, head, pages));
+        let history = head.and_then(|head| History::read_at(&self.repo, head, refs?, pages));
         let history = history.and_then(|mut history| {
             if selected
                 .as_ref()
                 .is_some_and(|id| history.position(id).is_none())
             {
-                history.load_page(&self.repo)?;
+                history.load_next_page(&self.repo)?;
             }
             Ok(history)
         });
@@ -1252,12 +1381,15 @@ impl App {
         match (self.focus, &self.log.files) {
             (Focus::Files, _) => match self.selected_row()?.node {
                 Node::Dir { path, .. } => Some(DiffJob::Dir {
-                    files: self.files_under(&path).into_iter().cloned().collect(),
+                    files: FileList::files_under(&self.status.files, &path)
+                        .into_iter()
+                        .cloned()
+                        .collect(),
                     path,
                 }),
                 Node::File(_) => self.selected().cloned().map(DiffJob::File),
             },
-            (Focus::Log, Some(files)) => files.diff_job(),
+            (Focus::Log, Some(files)) => files.diff_job(self.view),
             (Focus::Log, None) => None,
         }
     }
@@ -1279,20 +1411,6 @@ impl App {
         }
         replaced
     }
-
-    /// The files under the directory at `dir`, collapsed ones too, in tree order.
-    fn files_under(&self, dir: &std::path::Path) -> Vec<&File> {
-        let files = &self.status.files;
-        View::Tree
-            .rows(files, &HashSet::new())
-            .into_iter()
-            .filter_map(|row| match row.node {
-                Node::File(index) => files.get(index),
-                Node::Dir { .. } => None,
-            })
-            .filter(|file| file.is_under(dir))
-            .collect()
-    }
 }
 
 pub(crate) enum Scroll {
@@ -1306,7 +1424,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        git::{diff::LineKind, log::PAGE},
+        git::{
+            diff::LineKind,
+            log::{PAGE, RefKind},
+        },
         test_support::{TempDir, TempRepo},
         trace::Trace,
     };
@@ -1353,10 +1474,33 @@ mod tests {
         assert_eq!(
             (forward, back),
             (
-                [log, (Pane::Terminal(Keys::Gzy), Focus::Log), files],
-                [(Pane::Terminal(Keys::Gzy), Focus::Files), log, files],
+                [log, (Pane::Terminal(Keys::Gunt), Focus::Log), files],
+                [(Pane::Terminal(Keys::Gunt), Focus::Files), log, files],
             )
         );
+    }
+
+    #[test]
+    fn while_a_commit_is_open_tab_and_backtab_go_between_its_files_and_the_terminal() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        repo.commit_all();
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        press(&mut app, KeyCode::Enter);
+        let mut visit = |code| {
+            press(&mut app, code);
+            (app.pane, app.focus)
+        };
+
+        let forward = [KeyCode::Tab; 2].map(&mut visit);
+        let back = [KeyCode::BackTab; 2].map(&mut visit);
+
+        let (files, terminal) = (
+            (Pane::Files, Focus::Log),
+            (Pane::Terminal(Keys::Gunt), Focus::Log),
+        );
+        assert_eq!((forward, back), ([terminal, files], [terminal, files]));
     }
 
     fn selected_subject(app: &App) -> Option<&str> {
@@ -1422,6 +1566,35 @@ mod tests {
                 app.log.state.selected()
             ),
             (Some("c2"), Some("c2"), Some(PAGE))
+        );
+    }
+
+    #[test]
+    fn refresh_reads_the_refs_once_when_it_reads_on_to_find_the_selected_commit() {
+        let repo = TempRepo::new();
+        repo.empty_commits(PAGE);
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        (0..PAGE - 2).for_each(|_| {
+            press(&mut app, KeyCode::Char('j'));
+        });
+        repo.git(["commit", "-q", "--allow-empty", "-m", "new 1"]);
+        repo.git(["commit", "-q", "--allow-empty", "-m", "new 2"]);
+
+        let written = traced(|| {
+            press(&mut app, KeyCode::Char('r'));
+        });
+
+        let reads = written
+            .lines()
+            .filter(|line| {
+                line.contains(r#""subcommand":"for-each-ref""#) && line.contains(r#""ph":"B""#)
+            })
+            .count();
+        assert_eq!(
+            (reads, selected_subject(&app)),
+            (1, Some("c2")),
+            "{written}"
         );
     }
 
@@ -1495,6 +1668,113 @@ mod tests {
         );
     }
 
+    fn commit_outline(app: &App) -> Vec<(usize, String)> {
+        let files = app.log.files.as_ref().expect("an open commit");
+        files
+            .rows(app.view)
+            .iter()
+            .map(|row| (row.depth, row.name.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn an_open_commits_files_are_a_tree_that_enter_folds_and_backtick_flattens_with_the_files_list()
+    {
+        let repo = TempRepo::new();
+        repo.write("first", "1\n");
+        repo.commit_all();
+        ["d/a", "d/b", "z"]
+            .into_iter()
+            .for_each(|path| repo.write(path, "x\n"));
+        repo.commit_all();
+        repo.write("w/x.txt", "w\n");
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+
+        press(&mut app, KeyCode::Enter);
+        let tree = (commit_outline(&app), commit_file_path(&app));
+        press(&mut app, KeyCode::Enter);
+        let folded = commit_outline(&app);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('`'));
+        let flat = (commit_outline(&app), commit_file_path(&app));
+
+        let rows = |rows: &[(usize, &str)]| {
+            rows.iter()
+                .map(|(depth, name)| (*depth, (*name).to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (tree, folded, flat, selected_key(&app)),
+            (
+                (rows(&[(0, "d"), (1, "a"), (1, "b"), (0, "z")]), None),
+                rows(&[(0, "d"), (0, "z")]),
+                (
+                    rows(&[(0, "d/a"), (0, "d/b"), (0, "z")]),
+                    Some(PathBuf::from("d/b"))
+                ),
+                Some(Key::File("w/x.txt".into())),
+            )
+        );
+    }
+
+    #[test]
+    fn an_open_commits_directory_row_shows_each_file_under_it_as_its_own_row_does() {
+        let repo = TempRepo::new();
+        repo.write("d/m", "1\n2\n");
+        repo.write("d/del", "gone\n");
+        repo.write("d/p", "p\n");
+        repo.write("x/r", "1\n2\n3\n4\n");
+        repo.write("dx/f", "1\n");
+        repo.commit_all();
+        repo.write("d/m", "1\nM\n");
+        repo.write("d/a", "a\n");
+        repo.git(["rm", "-q", "d/del", "d/p"]);
+        repo.write("d/p/q", "q\n");
+        repo.git(["mv", "x/r", "d/r"]);
+        repo.write("d/r", "1\n2\n3\nR\n");
+        repo.write("dx/f", "X\n");
+        repo.commit_all();
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+
+        press(&mut app, KeyCode::Enter);
+        let Diff::Dir { files, .. } = &app.diff else {
+            panic!("not a directory diff: {:?}", app.diff);
+        };
+        let shown = files
+            .iter()
+            .map(|(file, sections)| (file.path().to_owned(), format!("{sections:?}")))
+            .collect::<Vec<_>>();
+        let alone = shown
+            .iter()
+            .map(|(path, _)| {
+                let files = app.log.files.as_mut().expect("an open commit");
+                let key = Some(Key::File(path.clone()));
+                let row = files
+                    .rows(app.view)
+                    .iter()
+                    .position(|row| row.key(files.entries()) == key);
+                files.list.state.select(row);
+                app.reload_diff();
+                app.settle_diff();
+                (path.clone(), format!("{:?}", app.sections()))
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            shown
+                .iter()
+                .map(|(path, _)| path.to_str())
+                .collect::<Vec<_>>(),
+            ["d/p/q", "d/a", "d/del", "d/m", "d/p", "d/r"].map(Some)
+        );
+        assert!(shown.iter().all(|(_, sections)| sections.contains("Ok(")));
+        assert_eq!(shown, alone);
+    }
+
     #[test]
     fn a_refresh_with_head_unmoved_does_not_read_the_log_again() {
         let repo = TempRepo::new();
@@ -1514,6 +1794,31 @@ mod tests {
             .as_ref()
             .map(|history| history.commits().len());
         assert_eq!(commits, Ok(2));
+    }
+
+    #[test]
+    fn a_refresh_with_head_unmoved_rereads_the_log_when_refs_moved() {
+        let repo = TempRepo::new();
+        repo.empty_commits(2);
+        let mut app = repo.app();
+        repo.git(["checkout", "-q", "-b", "other"]);
+        repo.git(["tag", "t1", "HEAD~1"]);
+
+        press(&mut app, KeyCode::Char('r'));
+
+        let names = app.log.history.as_ref().map(|history| {
+            let names = history
+                .commits()
+                .iter()
+                .flat_map(|commit| &commit.refs)
+                .filter(|label| label.kind != RefKind::Branch)
+                .map(|label| format!("{:?} {}", label.kind, label.name));
+            names.collect::<Vec<_>>()
+        });
+        assert_eq!(
+            names,
+            Ok(vec!["Head other".to_owned(), "Tag t1".to_owned()])
+        );
     }
 
     #[test]
@@ -1655,7 +1960,7 @@ mod tests {
     }
 
     #[test]
-    fn a_trace_records_gzy_keys_but_not_keys_typed_into_the_shell() {
+    fn a_trace_records_gunt_keys_but_not_keys_typed_into_the_shell() {
         let repo = TempRepo::new();
         let mut app = repo.app();
 
@@ -1693,7 +1998,7 @@ mod tests {
     }
 
     #[test]
-    fn in_input_mode_gzy_keys_go_to_the_shell() {
+    fn in_input_mode_gunt_keys_go_to_the_shell() {
         let repo = TempRepo::new();
         let mut app = repo.app();
         type_in_terminal(&mut app);
@@ -1752,7 +2057,7 @@ mod tests {
 
         assert_eq!(
             (app.pane, app.status.files.len()),
-            (Pane::Terminal(Keys::Gzy), 1)
+            (Pane::Terminal(Keys::Gunt), 1)
         );
         shell(&mut app).write(b"after").unwrap();
         shell(&mut app).wait_for_screen("after");
@@ -1828,7 +2133,7 @@ mod tests {
         assert_eq!(
             (app.pane, app.shell.as_ref().err().map(String::as_str)),
             (
-                Pane::Terminal(Keys::Gzy),
+                Pane::Terminal(Keys::Gunt),
                 Some("shell exited (code 0) - Enter to restart")
             )
         );
@@ -1841,7 +2146,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_restarts_a_shell_that_exited_while_gzy_was_not_looking() {
+    fn enter_restarts_a_shell_that_exited_while_gunt_was_not_looking() {
         let repo = TempRepo::new();
         let mut app = repo.app();
         app.shell = Ok(Shell::spawn(CommandBuilder::new("true"), Size::new(80, 24)).unwrap());
@@ -1861,14 +2166,14 @@ mod tests {
     fn enter_retries_a_shell_that_cannot_start_and_keeps_the_keys() {
         let repo = TempRepo::new();
         let mut app = repo.app();
-        app.shell_command = CommandBuilder::new("/nonexistent/gzy-shell");
+        app.shell_command = CommandBuilder::new("/nonexistent/gunt-shell");
         app.shell = Err("earlier failure".into());
         press(&mut app, KeyCode::BackTab);
 
         press(&mut app, KeyCode::Enter);
 
         let message = app.shell.as_ref().err().map(String::as_str);
-        assert_eq!(app.pane, Pane::Terminal(Keys::Gzy));
+        assert_eq!(app.pane, Pane::Terminal(Keys::Gunt));
         assert!(
             message.is_some_and(|message| message.starts_with("no shell: ")),
             "{message:?}"
@@ -1883,7 +2188,7 @@ mod tests {
 
         press(&mut app, KeyCode::Char('r'));
 
-        assert_eq!(app.pane, Pane::Terminal(Keys::Gzy));
+        assert_eq!(app.pane, Pane::Terminal(Keys::Gunt));
     }
 
     #[test]
@@ -2987,7 +3292,7 @@ mod tests {
         };
         let shown = files
             .iter()
-            .map(|(file, sections)| (file.path.clone(), format!("{sections:?}")))
+            .map(|(file, sections)| (file.path().to_owned(), format!("{sections:?}")))
             .collect::<Vec<_>>();
         let alone = shown
             .iter()

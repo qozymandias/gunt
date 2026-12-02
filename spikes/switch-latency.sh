@@ -1,10 +1,10 @@
 #!/bin/sh
-# Spike T1: measures the attach/detach round trip gzy depends on, in the terminal this runs in.
+# Spike T1: measures the attach/detach round trip gunt depends on, in the terminal this runs in.
 #
-# gzy to nvim: from just before the cursor-positioning RPC to the first terminal output that contains the
+# gunt to nvim: from just before the cursor-positioning RPC to the first terminal output that contains the
 # fixture's marker line (recorded by macOS `script -r`, microsecond timestamps).
-# nvim to gzy: from the <leader>gg handler running to a stand-in full-screen redraw finishing after the
-# remote UI client exits. gzy's real resume also refreshes git status, so this is a floor, not the total.
+# nvim to gunt: from the <leader>gg handler running to a stand-in full-screen redraw finishing after the
+# remote UI client exits. gunt's real resume also refreshes git status, so this is a floor, not the total.
 #
 # Usage: spikes/switch-latency.sh            (your normal nvim config)
 #        NVIM_ARGS=--clean spikes/switch-latency.sh
@@ -42,10 +42,10 @@ rpc() {
     nvim --server "$sock" --remote-expr "$1" </dev/null 2>/dev/null
 }
 
-perl -e 'for (1..200) { print $_ == 100 ? "-- GZY_SPIKE_MARKER line 100\n" : "local x$_ = $_\n" }' >"$fixture"
+perl -e 'for (1..200) { print $_ == 100 ? "-- GUNT_SPIKE_MARKER line 100\n" : "local x$_ = $_\n" }' >"$fixture"
 
 cat >"$work/setup.lua" <<EOF
-GzySpike = {}
+GuntSpike = {}
 local events = io.open("$events", "a")
 local function log(name)
     local sec, usec = vim.uv.gettimeofday()
@@ -56,8 +56,8 @@ vim.api.nvim_create_autocmd("UIEnter", { callback = function() log("uienter") en
 vim.keymap.set("n", "<leader>gg", function()
     log("detach")
     vim.cmd.detach()
-end, { desc = "gzy spike: detach" })
-function GzySpike.goto()
+end, { desc = "gunt spike: detach" })
+function GuntSpike.goto()
     vim.cmd.edit("$fixture")
     vim.api.nvim_win_set_cursor(0, { 100, 0 })
     vim.cmd("normal! zz")
@@ -91,7 +91,7 @@ first_frame() {
             read($f, $body, $len) if $len;
             next unless $dir == ord("o");
             $out .= $body;
-            if (index($out, "GZY_SPIKE_MARKER") >= 0) { printf "%d.%06d\n", $sec, $usec; exit 0 }
+            if (index($out, "GUNT_SPIKE_MARKER") >= 0) { printf "%d.%06d\n", $sec, $usec; exit 0 }
         }
         exit 1;
     ' "$1"
@@ -122,7 +122,7 @@ while [ "$i" -le "$N" ]; do
     fi
     : >"$events"
     t_start=$(now)
-    rpc "execute('lua GzySpike.goto()')" >/dev/null
+    rpc "execute('lua GuntSpike.goto()')" >/dev/null
     script -q -r "$work/rec.bin" nvim --remote-ui --server "$sock"
     t_redrawn=$(redraw)
     t_frame=$(first_frame "$work/rec.bin" || echo none)

@@ -14,11 +14,11 @@
 --   'confirm' or :confirm    nvim's save dialog for any the autowrite did not save, one buffer at a time in
 --                            nvim's order
 --   otherwise                left alone, so nvim refuses with E37/E162 as usual
---   vim.cmd("q!") etc.       command unknown, left alone: nvim stops the server and gzy restarts it cold
+--   vim.cmd("q!") etc.       command unknown, left alone: nvim stops the server and gunt restarts it cold
 -- A command line counts only when its quit is the last command and the only quit; `:q! | q` is unknown.
 -- The UI detaches only once no modified buffer is left; a failed write or a cancelled dialog stays attached.
 
-local group = vim.api.nvim_create_augroup("gzy_quit_override", { clear = true })
+local group = vim.api.nvim_create_augroup("gunt_quit_override", { clear = true })
 
 -- The quit command about to run, when it came from the command line, ZZ or ZQ.
 local pending
@@ -223,7 +223,7 @@ local function swap_window()
         vim.o[name] = value
     end)
     if not ok then
-        -- The quit goes ahead and stops the server; the error is the only sign before gzy restarts it cold.
+        -- The quit goes ahead and stops the server; the error is the only sign before gunt restarts it cold.
         error(err, 0)
     end
     vim.cmd(layout)
@@ -276,7 +276,7 @@ vim.iter({ ZZ = { name = "xit", bang = false }, ZQ = { name = "quit", bang = tru
         vim.keymap.set("n", lhs, function()
             remember(cmd)
             return lhs
-        end, { expr = true, desc = "gzy: detach instead of stopping the server on the last window" })
+        end, { expr = true, desc = "gunt: detach instead of stopping the server on the last window" })
     end
 end)
 
@@ -294,7 +294,7 @@ vim.api.nvim_create_autocmd("ExitPre", {
     callback = function()
         local cmd = current or {}
         current = nil
-        -- gzy stops the server over RPC with no UI attached; that quit must go through.
+        -- gunt stops the server over RPC with no UI attached; that quit must go through.
         if #vim.api.nvim_list_uis() == 0 then
             return
         end

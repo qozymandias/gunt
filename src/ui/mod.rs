@@ -12,9 +12,39 @@ use ratatui::{
     layout::{Constraint, Layout},
     style::Style,
     text::Line,
+    widgets::{Block, BorderType},
 };
 
 use crate::app::{App, Focus, Keys, Pane, Select};
+
+/// A pane's border: thick and bright while the pane has the keys, dim otherwise, so focus reads at a glance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outline {
+    Focused,
+    Unfocused,
+}
+
+impl Outline {
+    fn block<'a>(self, title: impl Into<Line<'a>>) -> Block<'a> {
+        let block = Block::bordered().title(title);
+        match self {
+            Self::Focused => block
+                .border_type(BorderType::Thick)
+                .border_style(Style::new().cyan().bold()),
+            Self::Unfocused => block.border_style(Style::new().dark_gray()),
+        }
+    }
+}
+
+impl App {
+    /// `outline` for a pane, which is `Unfocused` whatever its focus while the quit prompt has the keys.
+    fn outline(&self, outline: Outline) -> Outline {
+        match self.quit_prompt {
+            Some(_) => Outline::Unfocused,
+            None => outline,
+        }
+    }
+}
 
 impl App {
     fn hints(&self) -> &'static str {
@@ -24,7 +54,8 @@ impl App {
                  r refresh  q quit"
             }
             (Pane::Files, Focus::Log) if self.log.files.is_some() => {
-                "j/k move  ^j/^k half page  enter hunks  e edit  esc log  tab pane  ^d/^u scroll  r refresh  q quit"
+                "j/k move  ^j/^k half page  enter hunks/fold  e edit  ` tree  esc log  tab pane  ^d/^u scroll  \
+                 r refresh  q quit"
             }
             (Pane::Files, Focus::Log) => {
                 "j/k move  ^j/^k half page  enter files  tab pane  r refresh  q quit"
@@ -35,7 +66,7 @@ impl App {
             (Pane::Diff(Select::Lines { .. }), _) => {
                 "j/k line  v anchor  space stage  esc hunks  e edit  ^d/^u scroll  r refresh  q quit"
             }
-            (Pane::Terminal(Keys::Gzy), _) => {
+            (Pane::Terminal(Keys::Gunt), _) => {
                 "enter type  ^d/^u scroll  e edit  tab pane  r refresh  q quit"
             }
             (Pane::Terminal(Keys::Shell | Keys::ShellHoldingEsc(_)), _) => {
@@ -58,10 +89,13 @@ impl App {
         ])
         .areas(frame.area());
         let [lists, diff] =
-            Layout::horizontal([Constraint::Percentage(35), Constraint::Fill(1)]).areas(main);
-        let [files, log] =
-            Layout::vertical([Constraint::Fill(2), Constraint::Fill(1)]).areas(lists);
-        self.render_files(frame, files);
+            Layout::horizontal([Constraint::Percentage(20), Constraint::Fill(1)]).areas(main);
+        let [top, log] = Layout::vertical([Constraint::Fill(2), Constraint::Fill(1)]).areas(lists);
+        // An open commit's files take the Files list's place, over the log they were opened from.
+        match self.log.files {
+            Some(_) => self.render_commit_files(frame, top),
+            None => self.render_files(frame, top),
+        }
         self.render_log(frame, log);
         self.render_diff(frame, diff);
         self.render_terminal(frame, terminal);
@@ -151,6 +185,7 @@ mod tests {
         crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
         layout::Rect,
         style::{Color, Modifier},
+        symbols::border::{PLAIN, THICK},
     };
 
     use super::*;
@@ -165,6 +200,99 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.render(frame)).unwrap();
         terminal
+    }
+
+    #[test]
+    fn a_hunk_header_shows_the_function_context_git_found() {
+        let repo = TempRepo::new();
+        let body = (1..=9).map(|n| format!("    {n}\n")).collect::<String>();
+        let before = format!("fn outer() {{\n{body}}}\n");
+        repo.write("f.txt", &before);
+        repo.commit_all();
+        repo.write("f.txt", before.replace("    7\n", "    seven\n"));
+        let mut app = repo.app();
+        app.settle_diff();
+
+        let terminal = draw(&mut app, 120, 30);
+
+        cell_of(&terminal, "@@ -5,7 +5,7 @@ fn outer() {", 0);
+    }
+
+    #[test]
+    fn a_hunk_header_shows_the_scopes_treesitter_found_in_place_of_gits() {
+        let repo = TempRepo::new();
+        let body = (1..=9).map(|n| format!("    {n}\n")).collect::<String>();
+        let before = format!("fn outer() {{\n{body}}}\n");
+        repo.write("f.txt", &before);
+        repo.commit_all();
+        repo.write("f.txt", before.replace("    7\n", "    seven\n"));
+        let mut app = repo.app();
+        app.settle_diff();
+        let scopes = vec![b"impl A".to_vec(), b"fn outer()".to_vec()];
+        app.paint = Some(Paint {
+            theme: theme(),
+            sections: vec![SectionPaint {
+                enclosing: HashMap::from([(
+                    0,
+                    nvim::Enclosing {
+                        scopes,
+                        code: nvim::Code::Other,
+                    },
+                )]),
+                ..SectionPaint::default()
+            }],
+        });
+
+        let terminal = draw(&mut app, 120, 30);
+
+        cell_of(&terminal, "@@ -5,7 +5,7 @@ impl A > fn outer()", 0);
+    }
+
+    #[test]
+    fn a_hunk_in_a_test_file_is_tagged_and_tinted_as_test_code() {
+        let repo = TempRepo::new();
+        let body = (1..=9).map(|n| format!("    {n}\n")).collect::<String>();
+        let before = format!("fn outer() {{\n{body}}}\n");
+        repo.write("tests/f.txt", &before);
+        repo.commit_all();
+        repo.write("tests/f.txt", before.replace("    7\n", "    seven\n"));
+        let mut app = repo.app();
+        app.settle_diff();
+
+        let terminal = draw(&mut app, 120, 30);
+
+        let header = cell_of(&terminal, "@@ -5,7 +5,7 @@ [test] fn outer() {", 0);
+        assert_eq!(header.fg, Color::Yellow);
+    }
+
+    #[test]
+    fn a_hunk_treesitter_finds_in_a_test_is_tagged_and_tinted_as_test_code() {
+        let repo = TempRepo::new();
+        let body = (1..=9).map(|n| format!("    {n}\n")).collect::<String>();
+        let before = format!("fn outer() {{\n{body}}}\n");
+        repo.write("f.txt", &before);
+        repo.commit_all();
+        repo.write("f.txt", before.replace("    7\n", "    seven\n"));
+        let mut app = repo.app();
+        app.settle_diff();
+        app.paint = Some(Paint {
+            theme: theme(),
+            sections: vec![SectionPaint {
+                enclosing: HashMap::from([(
+                    0,
+                    nvim::Enclosing {
+                        scopes: Vec::new(),
+                        code: nvim::Code::Test,
+                    },
+                )]),
+                ..SectionPaint::default()
+            }],
+        });
+
+        let terminal = draw(&mut app, 120, 30);
+
+        let header = cell_of(&terminal, "@@ -5,7 +5,7 @@ [test] fn outer() {", 0);
+        assert_eq!(header.fg, Color::Yellow);
     }
 
     #[test]
@@ -348,6 +476,7 @@ mod tests {
                     spans(2, &[(0..5, bold)]),
                 ]),
                 plain: false,
+                ..SectionPaint::default()
             }],
         });
 
@@ -641,9 +770,133 @@ mod tests {
     }
 
     #[test]
+    fn log_hashes_are_coloured_by_reach_and_refs_labelled_after_them() {
+        let repo = TempRepo::new();
+        repo.git(["config", "remote.origin.url", "/nonexistent"]);
+        repo.git([
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        repo.git(["commit", "-q", "--allow-empty", "-m", "merged"]);
+        repo.git(["branch", "-m", "main"]);
+        repo.git(["tag", "v1"]);
+        repo.git(["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        repo.git(["checkout", "-q", "-b", "feat"]);
+        repo.git(["commit", "-q", "--allow-empty", "-m", "pushed"]);
+        repo.git(["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+        repo.git(["config", "branch.feat.remote", "origin"]);
+        repo.git(["config", "branch.feat.merge", "refs/heads/feat"]);
+        repo.git(["commit", "-q", "--allow-empty", "-m", "local"]);
+        let short = |rev: &str| {
+            let short = repo.git(["rev-parse", "--short", rev]);
+            String::from_utf8(short).unwrap().trim_end().to_owned()
+        };
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Tab));
+
+        let terminal = draw(&mut app, 240, 40);
+
+        let colours = [
+            (short("HEAD"), 0),
+            (short("HEAD~1"), 0),
+            (short("HEAD~2"), 0),
+            ("HEAD -> feat".to_owned(), 0),
+            ("HEAD -> feat".to_owned(), 8),
+            ("origin/feat".to_owned(), 0),
+            ("origin/main".to_owned(), 0),
+            (" main)".to_owned(), 1),
+            ("tag: v1".to_owned(), 0),
+        ]
+        .map(|(needle, offset)| cell_of(&terminal, &needle, offset).fg);
+        assert_eq!(
+            colours,
+            [
+                Color::Red,
+                Color::Yellow,
+                Color::Green,
+                Color::Cyan,
+                Color::Green,
+                Color::Red,
+                Color::Red,
+                Color::Green,
+                Color::Yellow,
+            ]
+        );
+        insta::assert_snapshot!(terminal.backend());
+    }
+
+    #[test]
+    fn log_subjects_are_coloured_by_the_branch_owning_them_but_not_head_s_and_main_s_dimmed() {
+        let repo = TempRepo::new();
+        repo.git(["commit", "-q", "--allow-empty", "-m", "on main"]);
+        repo.git(["branch", "-m", "main"]);
+        repo.git(["checkout", "-q", "-b", "feat"]);
+        repo.git(["commit", "-q", "--allow-empty", "-m", "on wip"]);
+        repo.git(["branch", "wip"]);
+        repo.git(["commit", "-q", "--allow-empty", "-m", "on feat"]);
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Tab));
+
+        let terminal = draw(&mut app, 240, 40);
+
+        let colours =
+            ["on feat", "on wip", "on main"].map(|needle| cell_of(&terminal, needle, 0).fg);
+        assert_eq!(colours, [Color::Reset, Color::Blue, Color::DarkGray]);
+    }
+
+    #[test]
+    fn the_log_marks_each_fork_down_head_s_first_parents_and_selects_past_the_marks() {
+        let repo = TempRepo::new();
+        repo.git(["commit", "-q", "--allow-empty", "-m", "subject-trunk"]);
+        repo.git(["branch", "-m", "main"]);
+        repo.git(["checkout", "-q", "-b", "feat1"]);
+        repo.git(["commit", "-q", "--allow-empty", "-m", "subject-stacked"]);
+        repo.git(["checkout", "-q", "-b", "feat2"]);
+        repo.git(["commit", "-q", "--allow-empty", "-m", "subject-own"]);
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Tab));
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+        app.handle(KeyEvent::from(KeyCode::Char('j')));
+
+        let terminal = draw(&mut app, 240, 40);
+
+        let buffer = terminal.backend().buffer();
+        // The log's column only, as the diff can repeat a subject.
+        let rows = buffer
+            .area
+            .rows()
+            .map(|row| {
+                row.columns()
+                    .take(48)
+                    .map(|at| buffer[(at.x, at.y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let found = [
+            "subject-own",
+            "-- feat1 --",
+            "subject-stacked",
+            "-- main --",
+            "subject-trunk",
+        ]
+        .map(|needle| rows.iter().position(|row| row.contains(needle)));
+        let first = found[0].expect("subject-own is in the log");
+        assert_eq!(found, std::array::from_fn(|index| Some(first + index)));
+        let selected = rows[first..first + 5]
+            .iter()
+            .map(|row| row.chars().nth(1) == Some('>'))
+            .collect::<Vec<_>>();
+        assert_eq!(selected, [false, false, false, false, true]);
+        assert_eq!(cell_of(&terminal, "-- main --", 0).fg, Color::DarkGray);
+    }
+
+    #[test]
     fn the_focused_log_shows_hash_and_subject_under_the_files_list() {
         let repo = TempRepo::new();
         repo.git(["commit", "-q", "--allow-empty", "-m", "first"]);
+        // Named, as git's default branch name differs between versions.
+        repo.git(["branch", "-m", "main"]);
         repo.git([
             "commit",
             "-q",
@@ -655,11 +908,12 @@ mod tests {
         app.handle(KeyEvent::from(KeyCode::Tab));
         app.handle(KeyEvent::from(KeyCode::Char('j')));
 
-        insta::assert_snapshot!(draw(&mut app, 72, 20).backend());
+        // Wide enough for the top row's label and subject in the narrow left column.
+        insta::assert_snapshot!(draw(&mut app, 200, 20).backend());
     }
 
     #[test]
-    fn an_open_commit_lists_its_files_in_place_of_the_log_with_the_selected_ones_diff() {
+    fn an_open_commit_lists_its_files_as_a_tree_over_the_log_with_the_selected_ones_diff() {
         let repo = TempRepo::new();
         repo.write("a", "1\n2\n");
         repo.write("gone", "x\n");
@@ -667,7 +921,7 @@ mod tests {
         repo.git(["commit", "-q", "-m", "first"]);
         repo.git(["mv", "a", "b"]);
         repo.git(["rm", "-q", "gone"]);
-        repo.write("new", "n\n");
+        repo.write("d/new", "n\n");
         repo.git(["add", "-A"]);
         repo.git(["commit", "-q", "-m", "second"]);
         let mut app = repo.app();
@@ -938,6 +1192,86 @@ mod tests {
         );
         assert_eq!(down, 1);
         assert_eq!(app.shell.as_ref().unwrap().scrolled(), 0);
+    }
+
+    #[test]
+    fn only_the_focused_pane_has_a_thick_bright_outline_and_the_rest_are_dim() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        let outlines = |app: &mut App| {
+            let terminal = draw(app, 72, 15);
+            let buffer = terminal.backend().buffer();
+            let corners = buffer
+                .content()
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| [THICK.top_left, PLAIN.top_left].contains(&cell.symbol()))
+                .map(|(index, cell)| {
+                    let (x, y) = buffer.pos_of(index);
+                    let title = (x + 1..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .take_while(|symbol| ![THICK.top_right, PLAIN.top_right].contains(symbol))
+                        .filter(|symbol| {
+                            ![THICK.horizontal_top, PLAIN.horizontal_top].contains(symbol)
+                        })
+                        .collect::<String>()
+                        .trim()
+                        .to_owned();
+                    (
+                        title,
+                        cell.symbol() == THICK.top_left,
+                        cell.fg,
+                        cell.modifier.contains(Modifier::BOLD),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let focused = corners
+                .iter()
+                .filter(|corner| corner.1)
+                .map(|corner| corner.0.clone())
+                .collect::<Vec<_>>();
+            let styled = corners.iter().all(|corner| match corner.1 {
+                true => corner.2 == Color::Cyan && corner.3,
+                false => corner.2 == Color::DarkGray && !corner.3,
+            });
+            (focused, styled, corners.len())
+        };
+
+        let mut visit = |code: Option<KeyCode>| {
+            if let Some(code) = code {
+                app.handle(KeyEvent::from(code));
+            }
+            outlines(&mut app)
+        };
+        let visits = [
+            None,
+            Some(KeyCode::Tab),
+            Some(KeyCode::Tab),
+            Some(KeyCode::Tab),
+            Some(KeyCode::Enter),
+        ]
+        .map(&mut visit);
+        app.quit_prompt = Some(QuitPrompt {
+            buffers: vec![PathBuf::new()],
+            error: None,
+        });
+        let prompted = outlines(&mut app);
+
+        let one = |title: &str, corners| (vec![title.to_owned()], true, corners);
+        assert_eq!(
+            (visits, prompted),
+            (
+                [
+                    one("Files (1)", 4),
+                    one("Log", 4),
+                    one("terminal", 4),
+                    one("Files (1)", 4),
+                    one("Unstaged: f.txt", 4),
+                ],
+                one("Unsaved changes in nvim", 5),
+            )
+        );
     }
 
     #[test]

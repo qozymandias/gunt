@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, HighlightSpacing, List, ListItem},
 };
 
-use super::sanitise;
+use super::{Outline, sanitise};
 use crate::{
     app::{App, Focus, Pane},
     git::status::{Change, Entry, File},
@@ -27,51 +27,89 @@ impl App {
             .iter()
             .filter_map(|row| row.item(files))
             .collect::<Vec<_>>();
-        let list = self.left_list(Focus::Files, title, items);
+        let list = self.left_list(LeftList::Files, title, items);
         self.files.height = usize::from(Block::bordered().inner(area).height);
         frame.render_stateful_widget(list, area, &mut self.files.state);
     }
 
-    /// A list in the left column, highlighted while it is `focus` and has the keys.
+    /// `list`, a list in the left column, highlighted while it has the keys.
     pub(super) fn left_list<'a>(
         &self,
-        focus: Focus,
+        list: LeftList,
         title: String,
         items: Vec<ListItem<'a>>,
     ) -> List<'a> {
-        let (border, highlight, symbol) = match self.focus == focus && self.pane == Pane::Files {
-            true => (Style::new().cyan(), Style::new().reversed(), "> "),
-            false => (Style::new(), Style::new().bold(), "  "),
+        let open = self.log.files.is_some();
+        let keys = self.pane == Pane::Files
+            && match list {
+                LeftList::Files => self.focus == Focus::Files,
+                LeftList::Log => self.focus == Focus::Log && !open,
+                LeftList::CommitFiles => self.focus == Focus::Log && open,
+            };
+        let (outline, highlight, symbol) = match keys {
+            true => (Outline::Focused, Style::new().reversed(), "> "),
+            false => (Outline::Unfocused, Style::new().bold(), "  "),
         };
         List::new(items)
-            .block(Block::bordered().title(title).border_style(border))
+            .block(self.outline(outline).block(title))
             .highlight_style(highlight)
             .highlight_symbol(symbol)
             .highlight_spacing(HighlightSpacing::Always)
     }
 }
 
+/// A list in the left column.
+#[derive(Clone, Copy)]
+pub(super) enum LeftList {
+    Files,
+    /// `HEAD`'s commits.
+    Log,
+    /// The open commit's files.
+    CommitFiles,
+}
+
 impl Row {
     /// `files` being the list the row was built from.
     fn item(&self, files: &[File]) -> Option<ListItem<'static>> {
-        let indent = Span::raw("  ".repeat(self.depth));
-        let name = sanitise(self.name.as_os_str().as_bytes());
         let spans = match &self.node {
             Node::Dir { path, fold } => {
-                let glyph = match fold {
-                    Fold::Expanded => '\u{25be}',
-                    Fold::Collapsed => '\u{25b8}',
-                };
                 let colour = File::colour_of(files.iter().filter(|file| file.is_under(path)));
-                vec![indent, Span::styled(format!("{glyph} {name}"), colour)]
+                vec![Span::styled(
+                    format!("{} {}", fold.glyph(), self.label()),
+                    colour,
+                )]
             }
-            Node::File(index) => {
-                let mut spans = files.get(*index)?.spans(name);
-                spans.insert(0, indent);
-                spans
-            }
+            Node::File(index) => files.get(*index)?.spans(self.label()),
         };
-        Some(ListItem::new(Line::from(spans)))
+        Some(self.indented(spans))
+    }
+
+    /// `entries` being the open commit's files the row was built from; a file's status letter in yellow.
+    pub(super) fn commit_item(&self, entries: &[Entry]) -> Option<ListItem<'static>> {
+        let spans = match &self.node {
+            Node::Dir { fold, .. } => vec![Span::raw(format!("{} {}", fold.glyph(), self.label()))],
+            Node::File(index) => entries.get(*index)?.spans(self.label(), Color::Yellow),
+        };
+        Some(self.indented(spans))
+    }
+
+    fn label(&self) -> String {
+        sanitise(self.name.as_os_str().as_bytes())
+    }
+
+    /// `spans` after the row's indent.
+    fn indented(&self, spans: Vec<Span<'static>>) -> ListItem<'static> {
+        let indent = Span::raw("  ".repeat(self.depth));
+        ListItem::new(Line::from([vec![indent], spans].concat()))
+    }
+}
+
+impl Fold {
+    fn glyph(self) -> char {
+        match self {
+            Self::Expanded => '\u{25be}',
+            Self::Collapsed => '\u{25b8}',
+        }
     }
 }
 
@@ -128,11 +166,6 @@ impl File {
 }
 
 impl Entry {
-    pub(super) fn item(&self, colour: Color) -> ListItem<'static> {
-        let path = sanitise(self.path.as_os_str().as_bytes());
-        ListItem::new(Line::from(self.spans(path, colour)))
-    }
-
     /// Its status code, then `name`, or `<from> -> <name>` for a rename or copy.
     fn spans(&self, name: String, colour: Color) -> Vec<Span<'static>> {
         let label = match &self.change {

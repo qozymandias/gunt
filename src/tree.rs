@@ -1,4 +1,5 @@
-//! The rows of the Files list: its files grouped into a tree of directories, or flat.
+//! The rows of a file list (the Files list, or an open commit's files): its paths grouped into a tree of
+//! directories, or flat.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -7,9 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::git::status::File;
-
-/// How the Files list lays out its files.
+/// How the file lists lay out their files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
     Tree,
@@ -50,33 +49,40 @@ pub(crate) enum Key {
 
 impl Row {
     /// `files` being the list the row was built from.
-    pub(crate) fn key(&self, files: &[File]) -> Option<Key> {
+    pub(crate) fn key(&self, files: &[impl AsRef<Path>]) -> Option<Key> {
         match &self.node {
             Node::Dir { path, .. } => Some(Key::Dir(path.clone())),
-            Node::File(index) => Some(Key::File(files.get(*index)?.path.clone())),
+            Node::File(index) => Some(Key::File(files.get(*index)?.as_ref().to_owned())),
         }
     }
 }
 
 impl View {
+    /// Tree for flat and flat for tree.
+    pub(crate) fn other(self) -> Self {
+        match self {
+            Self::Tree => Self::Flat,
+            Self::Flat => Self::Tree,
+        }
+    }
+
     /// `files` as rows, hiding everything under a directory whose full path is in `collapsed`.
-    pub(crate) fn rows(self, files: &[File], collapsed: &HashSet<PathBuf>) -> Vec<Row> {
+    pub(crate) fn rows(self, files: &[impl AsRef<Path>], collapsed: &HashSet<PathBuf>) -> Vec<Row> {
         match self {
             Self::Flat => files
                 .iter()
                 .enumerate()
                 .map(|(index, file)| Row {
                     depth: 0,
-                    name: file.path.clone(),
+                    name: file.as_ref().to_owned(),
                     node: Node::File(index),
                 })
                 .collect(),
             Self::Tree => {
                 let mut root = Dir::default();
-                files
-                    .iter()
-                    .enumerate()
-                    .for_each(|(index, file)| root.insert(file.path.as_os_str().as_bytes(), index));
+                files.iter().enumerate().for_each(|(index, file)| {
+                    root.insert(file.as_ref().as_os_str().as_bytes(), index);
+                });
                 let mut rows = vec![];
                 root.push_rows(&PathBuf::new(), 0, collapsed, &mut rows);
                 rows
@@ -159,7 +165,7 @@ impl<'a> Dir<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::status::{Change, Entry, Object};
+    use crate::git::status::{Change, Entry, File, Object};
 
     fn entries(paths: &[&[u8]]) -> Vec<File> {
         paths

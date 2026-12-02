@@ -1,6 +1,6 @@
-# Implementation Plan: gzy v1
+# Implementation Plan: gunt v1
 
-Spec: `SPEC.md`. Idea: `docs/ideas/gzy.md`. Tasks: `tasks/todo.md`.
+Spec: `SPEC.md`. Idea: `docs/ideas/gunt.md`. Tasks: `tasks/todo.md`.
 
 ## Overview
 
@@ -18,7 +18,7 @@ nvim-highlighted diff, stage/unstage by file, hunk and line, and a seamless `e` 
   one code path and the laws cover both.
 - **`Hunk::target` computed once at parse time** (needs the new-side line count) and shared by navigation and
   `hunk_at`, so the two cannot disagree.
-- **All Lua lives in `src/nvim/gzy.lua`**, sent once per server start with `nvim_exec_lua`; Rust calls named
+- **All Lua lives in `src/nvim/gunt.lua`**, sent once per server start with `nvim_exec_lua`; Rust calls named
   functions in it. No plugin install.
 - **Highlighting reads snapshots, never live buffers.** Unsaved edits cannot shift colours.
 - **One row per path.** `Status` holds `files`, each with an optional staged and an optional unstaged
@@ -150,7 +150,7 @@ Phase 3. Everything touching `src/app.rs` is sequential.
 | Attach/detach slower than 100ms in real terminals | High | T1 gates the plan; fallback is embedding nvim's grid (replan) |
 | No robust quit override | Medium | T2; accepted fallback is a visible restart with LSP cold |
 | Latency harness reproduces the fake-pty artefact (unanswered terminal queries) | Medium | T16 harness answers DA1, OSC 10/11 and DECRQM queries; validated against T1's real-terminal numbers |
-| User configs fight gzy (own `<leader>gg`, session plugins, auto-quit plugins) | Medium | T2 and T18 test against a lazy.nvim config, e.g. LazyVim |
+| User configs fight gunt (own `<leader>gg`, session plugins, auto-quit plugins) | Medium | T2 and T18 test against a lazy.nvim config, e.g. LazyVim |
 | `git apply --cached` rejects generated patches on edge cases (no-newline, CRLF) | Medium | Laws in T14 with generators weighted toward those cases |
 | `vim.diff` renamed to `vim.text.diff` in 0.12 | Low | Lua uses `vim.text.diff or vim.diff`; CI covers 0.11 and stable |
 | A pathspec for a file also matches entries under a directory of the same name | Medium | T32: `:(exclude,literal)<path>/` beside each path, without `--literal-pathspecs`; tests stage `d/p` beside `d/p/q` and unstage beside a rename out |

@@ -1,4 +1,4 @@
-//! The nvim server never outlives gzy, however gzy ends.
+//! The nvim server never outlives gunt, however gunt ends.
 
 use std::{
     io::{BufRead, BufReader},
@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gzy::nvim::{Config, Server};
+use gunt::nvim::{Config, Server};
 
 const STARTUP: Duration = Duration::from_secs(10);
 
@@ -20,7 +20,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
         let name = format!(
-            "gzy-server-test-{}-{}",
+            "gunt-server-test-{}-{}",
             std::process::id(),
             NEXT_DIR.fetch_add(1, Ordering::Relaxed)
         );
@@ -120,17 +120,17 @@ fn nvim_exits_when_its_holder_gets(signal: &str) {
 }
 
 #[test]
-fn sigkill_of_gzy_stops_nvim() {
+fn sigkill_of_gunt_stops_nvim() {
     nvim_exits_when_its_holder_gets("-KILL");
 }
 
 #[test]
-fn sigterm_of_gzy_stops_nvim() {
+fn sigterm_of_gunt_stops_nvim() {
     nvim_exits_when_its_holder_gets("-TERM");
 }
 
 #[test]
-fn without_nvim_gzy_says_so_and_fails() {
+fn without_nvim_gunt_says_so_and_fails() {
     let dir = TempDir::new();
     let bin = dir.0.join("bin");
     std::fs::create_dir(&bin).unwrap();
@@ -145,7 +145,7 @@ fn without_nvim_gzy_says_so_and_fails() {
         .status()
         .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_gzy"))
+    let output = Command::new(env!("CARGO_BIN_EXE_gunt"))
         .arg(&dir.0)
         .env("PATH", &bin)
         .output()
@@ -155,6 +155,6 @@ fn without_nvim_gzy_says_so_and_fails() {
     assert!(!output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "gzy: gzy needs nvim 0.11 or newer, and found none on PATH\n"
+        "gunt: gunt needs nvim 0.11 or newer, and found none on PATH\n"
     );
 }

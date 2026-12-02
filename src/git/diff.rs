@@ -59,14 +59,19 @@ pub enum Content {
     Binary,
 }
 
+/// A hunk header's old and new `(start, length)`.
+type Ranges = [(u32, u32); 2];
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Hunk {
     old_start: u32,
     new_start: u32,
     lines: Vec<DiffLine>,
-    /// New-side lines gzy navigates to and matches against: the added lines, or for a deletion-only hunk the
+    /// New-side lines gunt navigates to and matches against: the added lines, or for a deletion-only hunk the
     /// first surviving line after it, clamped to the file's last line. Set once by `FileDiff::parse`.
     target: RangeInclusive<u32>,
+    /// See `Hunk::context`.
+    context: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,6 +141,15 @@ impl Renames {
 pub struct Diffs(Vec<Vec<u8>>);
 
 impl Diffs {
+    fn new(output: &[u8]) -> Self {
+        Self(
+            FileDiff::sections(output)
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect(),
+        )
+    }
+
     /// The diff of the file at `path`: its own sections, without those of files under a directory of the same
     /// name, which a pathspec also matches. A file git prints nothing for has no content change.
     pub fn of(&self, path: &Path) -> rootcause::Result<FileDiff> {
@@ -153,9 +167,22 @@ impl Repo {
     /// Every modified, added and deleted file's diff at or under `path` on `side`, renames unpaired.
     #[tracing::instrument(skip_all)]
     pub fn diffs(&self, path: &Path, side: Side) -> rootcause::Result<Diffs> {
-        let output = self.diff_output(&[path], side, Renames::Off)?;
-        let sections = FileDiff::sections(&output).into_iter().map(<[u8]>::to_vec);
-        Ok(Diffs(sections.collect()))
+        Ok(Diffs::new(&self.diff_output(
+            &[path],
+            side,
+            Renames::Off,
+        )?))
+    }
+
+    /// Every file's diff at or under `path` in the commit `commit` against `base`, renames unpaired.
+    #[tracing::instrument(skip_all)]
+    pub fn commit_diffs(&self, base: &str, commit: &str, path: &Path) -> rootcause::Result<Diffs> {
+        let output = self
+            .diff_command(Renames::Off)
+            .args([base, commit, "--"])
+            .arg(path)
+            .run(&[0])?;
+        Ok(Diffs::new(&output))
     }
 
     /// A rename's diff from `from` to `path`: only the lines that changed, as git shows a rename.
@@ -516,7 +543,7 @@ impl Hunk {
         if header.starts_with(b"@@@") {
             bail!("combined diff of an unmerged path is not supported");
         }
-        let [(old_start, old_len), (new_start, new_len)] = Self::ranges(header)?;
+        let ([(old_start, old_len), (new_start, new_len)], context) = Self::ranges(header)?;
         let (mut old, mut new) = (old_start, new_start);
         let (mut old_left, mut new_left) = (old_len, new_len);
         let mut parsed = Vec::<DiffLine>::new();
@@ -573,11 +600,12 @@ impl Hunk {
             new_start,
             lines: parsed,
             target,
+            context: context.to_vec(),
         })
     }
 
-    /// The `(start, length)` pairs from `@@ -a[,b] +c[,d] @@`; an omitted length is 1.
-    fn ranges(header: &[u8]) -> rootcause::Result<[(u32, u32); 2]> {
+    /// The `(start, length)` pairs from `@@ -a[,b] +c[,d] @@`, an omitted length 1, then the context after it.
+    fn ranges(header: &[u8]) -> rootcause::Result<(Ranges, &[u8])> {
         let rest = header
             .strip_prefix(b"@@ ")
             .ok_or_else(|| report!("expected a hunk header"))?;
@@ -593,7 +621,11 @@ impl Hunk {
             let (start, len) = range.split_once(',').unwrap_or((range, "1"));
             Ok((start.parse()?, len.parse()?))
         };
-        Ok([range(old.strip_prefix('-'))?, range(new.strip_prefix('+'))?])
+        let context = &rest[end + 3..];
+        Ok((
+            [range(old.strip_prefix('-'))?, range(new.strip_prefix('+'))?],
+            context.strip_prefix(b" ").unwrap_or(context),
+        ))
     }
 
     /// See `Hunk::target`. Relies on `-U3`: a deletion with surviving lines after it always has trailing
@@ -622,6 +654,12 @@ impl Hunk {
                 len => new_start + len - 1,
             });
         Ok(anchor..=anchor)
+    }
+
+    /// The text git printed after the header: the nearest line above the hunk its funcname rule matches, as
+    /// `diff.<driver>.xfuncname` or git's default sets it, or empty for none.
+    pub fn context(&self) -> &[u8] {
+        &self.context
     }
 
     pub fn old_start(&self) -> u32 {
@@ -823,6 +861,17 @@ mod tests {
         let diff = unstaged(numbered(3).concat(), "");
 
         assert_eq!(targets(&diff), vec![1..=1]);
+    }
+
+    #[test]
+    fn a_hunk_keeps_the_function_context_git_printed_after_its_header() {
+        let body = (1..=9).map(|n| format!("    {n}\n")).collect::<String>();
+        let before = format!("fn outer() {{\n{body}}}\n");
+
+        let diff = unstaged(&before, before.replace("    7\n", "    seven\n"));
+
+        let contexts = diff.hunks().iter().map(Hunk::context).collect::<Vec<_>>();
+        assert_eq!(contexts, vec![b"fn outer() {".as_slice()]);
     }
 
     #[test]
@@ -1087,7 +1136,7 @@ mod tests {
     /// Runs itself again with git environment variables that would override `-U3` and `--literal-pathspecs`.
     #[test]
     fn inherited_git_environment_is_ignored() {
-        const CHILD: &str = "GZY_TEST_INHERITED_GIT_ENV";
+        const CHILD: &str = "GUNT_TEST_INHERITED_GIT_ENV";
         if std::env::var_os(CHILD).is_none() {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([

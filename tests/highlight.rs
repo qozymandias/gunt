@@ -9,7 +9,7 @@ mod rgb_ui;
 
 use std::{collections::HashSet, ffi::OsString, ops::Range, path::Path, time::Duration};
 
-use gzy::nvim::{Config, Highlight, Server, Span, Style};
+use gunt::nvim::{Config, Highlight, Server, Span, Style};
 
 const LUA: &str = r#"-- A comment
 local M = {}
@@ -59,8 +59,8 @@ fn started_server() -> (Server, OsString) {
 }
 
 fn spans(server: &mut Server, path: &Path, text: &str, lines: &[Range<usize>]) -> Vec<Span> {
-    match server.highlight(path, text.as_bytes(), lines).unwrap() {
-        Highlight::Spans(spans) => spans,
+    match server.highlight(path, text.as_bytes(), lines, &[]).unwrap() {
+        Highlight::Parsed(parsed) => parsed.spans,
         Highlight::NoHighlighter => panic!("{} has no highlighter", path.display()),
     }
 }
@@ -73,7 +73,7 @@ fn style_at(spans: &[Span], line: usize, col: usize) -> Style {
         .unwrap_or_default()
 }
 
-/// gzy's spans for all of `text` give every cell the attributes nvim draws it with, once `colours` (Lua) has
+/// gunt's spans for all of `text` give every cell the attributes nvim draws it with, once `colours` (Lua) has
 /// run in the server.
 fn assert_draws_like_nvim(path: &str, text: &str, colours: &str) {
     assert!(
@@ -106,7 +106,7 @@ fn assert_draws_like_nvim(path: &str, text: &str, colours: &str) {
                 let mine = style_at(ours, line, col);
                 (mine != theirs).then(|| {
                     format!(
-                        "line {line} col {col} {:?} in {content:?}: gzy {mine:?}, nvim {theirs:?}",
+                        "line {line} col {col} {:?} in {content:?}: gunt {mine:?}, nvim {theirs:?}",
                         &content[col..=col]
                     )
                 })
@@ -264,7 +264,7 @@ fn a_file_with_no_parser_has_no_highlighter() {
     let (mut server, _) = started_server();
 
     let highlight = server
-        .highlight(Path::new("notes.txt"), b"plain words\n", &[0..1])
+        .highlight(Path::new("notes.txt"), b"plain words\n", &[0..1], &[])
         .unwrap();
 
     assert_eq!(highlight, Highlight::NoHighlighter);

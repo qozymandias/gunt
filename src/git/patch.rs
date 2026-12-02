@@ -26,7 +26,7 @@ impl FromIterator<(usize, usize)> for Selection {
 impl Repo {
     /// Moves `selection`'s lines of `diff`, `file`'s diff on `side`, to the other side: stages them from the
     /// unstaged diff, unstages them from the staged one. Only the index changes. The resulting content is set
-    /// out by STAGE-SUBSET in specs/gzy_laws.md. Fails without touching the index for a file that can only be
+    /// out by STAGE-SUBSET in specs/gunt_laws.md. Fails without touching the index for a file that can only be
     /// moved whole (a submodule, rename, copy, type change, binary file, or one without changed lines), and for
     /// a selection that names no changed line or a line `diff` does not have.
     #[tracing::instrument(skip_all)]

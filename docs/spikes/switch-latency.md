@@ -15,7 +15,7 @@ ship with macOS except nvim):
   written. `script -r` records microsecond timestamps per chunk (checked: chunks 59ms apart were recorded
   as 59.3ms apart).
 - **back**: `<leader>gg` handler runs to a stand-in full-screen redraw finishing after the client exits.
-  gzy's real resume also refreshes git status, so this is a floor.
+  gunt's real resume also refreshes git status, so this is a floor.
 - `UIEnter` is logged as a diagnostic only.
 
 Run it outside tmux in each terminal; inside tmux it measures tmux's relay as well. Press `<leader>gg` each
@@ -73,12 +73,12 @@ appears outside tmux is not measured. It passes with time rather than with the n
 answered `--remote-expr 1` in under 100 ms from its second second, but that does not establish whether the
 switch delays come from work a UI triggers. Which part of the config causes it is unknown.
 
-For gzy: the server starts at gzy launch, which may allow it to warm before the first `e`; this has not been
+For gunt: the server starts at gunt launch, which may allow it to warm before the first `e`; this has not been
 measured, since the wait run waited with a UI attached. The first to-nvim measurement was about 2.5 s at
-normal pace and 0.52 s in the wait run. T16 measures switches in gzy itself.
+normal pace and 0.52 s in the wait run. T16 measures switches in gunt itself.
 
 ## Decision
 
 Proceed (2026-11-16). The author works inside tmux, so the three tmux runs above stand in for the planned
 per-terminal runs outside tmux, which were not done. All three medians are under 100 ms both ways. The slow
-first phase with the author's config is left for T16 to measure in gzy itself.
+first phase with the author's config is left for T16 to measure in gunt itself.

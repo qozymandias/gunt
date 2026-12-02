@@ -79,7 +79,7 @@ impl Repo {
         let mut command = self.git_writing(index);
         // Normal mode, with untracked directories listed file by file below, rather than --untracked-files=all:
         // git keeps one untracked cache, in the mode status.showUntrackedFiles names (normal by default), and
-        // bypasses it in any other mode. Only under IndexWrite::Save can gzy rewrite it either, so -uall would walk
+        // bypasses it in any other mode. Only under IndexWrite::Save can gunt rewrite it either, so -uall would walk
         // every directory on every refresh.
         command.args(["status", "--porcelain=v2", "-z", "--untracked-files=normal"]);
         let records = Status::records(&command.run(&[0])?)?;
@@ -256,7 +256,7 @@ impl Status {
         }
     }
 
-    /// A record's staged and unstaged entries; neither for a record gzy does not show.
+    /// A record's staged and unstaged entries; neither for a record gunt does not show.
     fn sides<'a>(
         record: &'a [u8],
         fields: &mut impl Iterator<Item = &'a [u8]>,
@@ -347,6 +347,19 @@ impl Entry {
     /// files and in any mode for a nested repository.
     fn is_untracked_directory(&self) -> bool {
         self.change == Change::Untracked && self.path.as_os_str().as_bytes().ends_with(b"/")
+    }
+}
+
+/// The path it is listed under: a rename's new path.
+impl AsRef<Path> for Entry {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for File {
+    fn as_ref(&self) -> &Path {
+        &self.path
     }
 }
 

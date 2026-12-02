@@ -23,13 +23,13 @@ pub mod status;
 #[derive(Debug, Clone)]
 pub struct Repo {
     root: PathBuf,
-    /// The user's own `GIT_OPTIONAL_LOCKS` as gzy started, which `IndexWrite::Save` restores.
+    /// The user's own `GIT_OPTIONAL_LOCKS` as gunt started, which `IndexWrite::Save` restores.
     optional_locks: Option<OsString>,
 }
 
 impl Repo {
     /// The repository containing `path`; fails with `not a git repository: <path>` outside one, or when the
-    /// installed git is older than gzy supports.
+    /// installed git is older than gunt supports.
     #[tracing::instrument(skip_all)]
     pub fn discover(path: &Path) -> rootcause::Result<Self> {
         Version::check_git(&Command::new("git").arg("version").run(&[0])?)?;
@@ -102,7 +102,7 @@ impl Repo {
     }
 
     /// A git command run in the root, with every pathspec taken literally so a selected path never expands as
-    /// a glob or magic pathspec. Inherited variables that would override the flags gzy relies on are removed.
+    /// a glob or magic pathspec. Inherited variables that would override the flags gunt relies on are removed.
     fn git(&self) -> Command {
         self.git_with(Pathspecs::Literal)
     }
@@ -192,7 +192,7 @@ pub enum IndexWrite {
 const GIT_MINIMUM: Version = Version(2, 25);
 
 impl Version {
-    /// Fails when the installed git is older than gzy supports.
+    /// Fails when the installed git is older than gunt supports.
     fn check_git(output: &[u8]) -> rootcause::Result<()> {
         Self::parse(output, "git version ")?.require("git", GIT_MINIMUM)
     }
@@ -250,7 +250,8 @@ impl CommandExt for Command {
             .map(OsStr::to_string_lossy)
             .collect::<Vec<_>>()
             .join(" ");
-        // Messages and spans name only the subcommand: the full command line carries the repository path.
+        // Messages and spans name only the subcommand: the full command line carries the repository path. The span
+        // records the output's size in its place, to tell a slow read of a large output from a slow git.
         let mut takes_value = false;
         let subcommand = self.get_args().find(|arg| {
             let is_subcommand = !takes_value && !arg.as_bytes().starts_with(b"-");
@@ -261,8 +262,11 @@ impl CommandExt for Command {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let _span = tracing::info_span!("git", subcommand = %subcommand).entered();
+        let span =
+            tracing::info_span!("git", subcommand = %subcommand, bytes = tracing::field::Empty)
+                .entered();
         let output = output(self).context("spawning git").attach(args.clone())?;
+        span.record("bytes", output.stdout.len());
         if !output
             .status
             .code()
@@ -327,7 +331,7 @@ mod tests {
 
         assert_eq!(
             report.format_current_context().to_string(),
-            "gzy needs git 2.25 or newer, found 2.24"
+            "gunt needs git 2.25 or newer, found 2.24"
         );
     }
 

@@ -1,5 +1,5 @@
-//! The handover between gzy and nvim: `e` picks the file nvim should open, the terminal goes to `nvim --remote-ui`
-//! until its UI detaches, and gzy then selects the hunk under nvim's cursor. Quitting waits on nvim here too.
+//! The handover between gunt and nvim: `e` picks the file nvim should open, the terminal goes to `nvim --remote-ui`
+//! until its UI detaches, and gunt then selects the hunk under nvim's cursor. Quitting waits on nvim here too.
 
 use std::{
     io::stdout,
@@ -15,6 +15,7 @@ use ratatui::{
         execute,
         terminal::{EnterAlternateScreen, enable_raw_mode},
     },
+    layout::Rect,
 };
 use rootcause::prelude::*;
 
@@ -32,12 +33,12 @@ const QUIET_WAIT: Duration = Duration::from_millis(250);
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 
 /// What a switch waits on nvim for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum NvimWait {
     Start,
     /// To answer, which it does only once its main loop is free.
     Answer,
-    /// To list its unsaved buffers before gzy quits.
+    /// To list its unsaved buffers before gunt quits.
     Quit,
 }
 
@@ -69,15 +70,17 @@ impl App {
     /// `e`: nvim with the selected file open, as `nvim <file>` opens it. A commit's file opens at the selected
     /// hunk, at its line in that commit.
     pub(crate) fn edit(&mut self) -> Flow {
+        let row = match self.focus {
+            Focus::Files => self.selected_row(),
+            Focus::Log => self.commit_row(),
+        };
+        if let Some(Node::Dir { path, .. }) = row.map(|row| row.node) {
+            let name = sanitise(path.as_os_str().as_bytes());
+            self.message = Some(format!("{name}/ is a directory - select a file"));
+            return Flow::Continue;
+        }
         let (path, line) = match (self.focus, &self.log.files) {
-            (Focus::Files, _) => {
-                if let Some(Node::Dir { path, .. }) = self.selected_row().map(|row| row.node) {
-                    let name = sanitise(path.as_os_str().as_bytes());
-                    self.message = Some(format!("{name}/ is a directory - select a file"));
-                    return Flow::Continue;
-                }
-                (self.selected().map(|file| &file.path), None)
-            }
+            (Focus::Files, _) => (self.selected().map(|file| &file.path), None),
             (Focus::Log, Some(_)) => {
                 self.settle_diff();
                 (
@@ -132,15 +135,19 @@ impl App {
         tracing::info_span!("reenter_terminal").in_scope(|| -> rootcause::Result<()> {
             enable_raw_mode()?;
             execute!(stdout(), EnterAlternateScreen)?;
-            terminal.clear()?;
+            // The viewport is fixed, and the terminal may have been resized in nvim. Resizing clears it too.
+            let (width, height) = ratatui::crossterm::terminal::size()?;
+            terminal.resize(Rect::new(0, 0, width, height))?;
             Ok(())
         })?;
         // Note: the colourscheme or parsers may have changed in nvim.
         self.paint_load.forget();
+        // The frame from before the switch, shown while the refresh below reads git.
+        self.draw(terminal)?;
         let place = match client {
             Err(err) => Err(report!("running nvim --remote-ui: {err}")),
             Ok(_) if !self.server.alive() => Err(report!("nvim exited; e starts it again")),
-            // Its own message went to the screen gzy has just redrawn over.
+            // Its own message went to the screen gunt has just redrawn over.
             Ok(status) if !status.success() => Err(report!("nvim --remote-ui failed ({status})")),
             Ok(_) => self.server.place(),
         };
@@ -202,7 +209,8 @@ impl App {
 
     /// Polls `poll` until it has an answer, which has no deadline as a busy nvim answers late rather than never.
     /// Once the wait is noticeable it says so on screen; Esc or Ctrl-C gives up. Other keys are dropped: they were
-    /// typed for nvim, which gzy cannot hand them to.
+    /// typed for nvim, which gunt cannot hand them to.
+    #[tracing::instrument(name = "nvim_wait", skip_all, fields(wait = ?wait))]
     fn wait_on_nvim<T>(
         &mut self,
         terminal: &mut DefaultTerminal,
@@ -221,7 +229,10 @@ impl App {
             let mut redraw = self.message.is_none() && start.elapsed() >= QUIET_WAIT;
             while event::poll(Duration::ZERO)? {
                 match event::read()? {
-                    Event::Resize(..) => redraw = true,
+                    Event::Resize(width, height) => {
+                        terminal.resize(Rect::new(0, 0, width, height))?;
+                        redraw = true;
+                    }
                     event => {
                         if event.as_key_press_event().is_some_and(NvimWait::cancels) {
                             bail!("{}", wait.cancelled());
@@ -499,6 +510,26 @@ mod tests {
             )
         };
         assert_eq!((from_list, from_terminal), (refused(), refused()));
+    }
+
+    #[test]
+    fn e_on_an_open_commits_directory_is_refused() {
+        let repo = TempRepo::new();
+        repo.write("d/f.txt", "f\n");
+        repo.commit_all();
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        press(&mut app, KeyCode::Enter);
+
+        let flow = press(&mut app, KeyCode::Char('e'));
+
+        assert_eq!(
+            (flow, app.message),
+            (
+                Flow::Continue,
+                Some("d/ is a directory - select a file".to_owned())
+            )
+        );
     }
 
     #[test]

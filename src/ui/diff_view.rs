@@ -11,17 +11,16 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::Block,
 };
 
-use super::{Sanitiser, sanitise};
+use super::{Outline, Sanitiser, sanitise};
 use crate::{
-    app::{App, Diff, Focus, Pane, Section, Select},
+    app::{App, Diff, DirFile, Focus, Pane, Section, Select},
     git::{
         diff::{Content, DiffLine, FileDiff, Hunk, LineKind, Newline, Side},
         status::{Change, Entry},
     },
-    nvim::{self, Rgb, Theme},
+    nvim::{self, Code, Rgb, Theme},
     paint::SectionPaint,
 };
 
@@ -32,9 +31,9 @@ impl App {
     #[tracing::instrument(skip_all)]
     pub(super) fn render_diff(&mut self, frame: &mut Frame, area: Rect) {
         let title = self.diff_title();
-        let (border, selected) = match self.pane {
-            Pane::Diff(_) => (Style::new().cyan(), Style::new().cyan().reversed()),
-            Pane::Files | Pane::Terminal(_) => (Style::new(), Style::new().cyan().bold()),
+        let (outline, selected) = match self.pane {
+            Pane::Diff(_) => (Outline::Focused, Style::new().reversed()),
+            Pane::Files | Pane::Terminal(_) => (Outline::Unfocused, Style::new().bold()),
         };
         let lines = match self.pane {
             Pane::Diff(select @ Select::Lines { line, .. }) => {
@@ -78,7 +77,7 @@ impl App {
                     let mut header = file.code();
                     header.push(Span::raw(" "));
                     header.push(Span::styled(
-                        sanitise(file.path.as_os_str().as_bytes()),
+                        sanitise(file.path().as_os_str().as_bytes()),
                         Style::new().bold(),
                     ));
                     if self.unhighlighted(start..start + sections.len()) {
@@ -88,9 +87,8 @@ impl App {
                         .iter()
                         .enumerate()
                         .flat_map(move |(index, section)| {
-                            let entry = section.side.and_then(|side| file.side(side));
                             section
-                                .lead(entry, sections.len())
+                                .lead(file.entry(section), sections.len())
                                 .into_iter()
                                 .chain(section.body(None, selected, None, painted(start + index)))
                         });
@@ -102,10 +100,7 @@ impl App {
             .paint
             .as_ref()
             .map_or(Style::new(), |paint| paint.theme.base());
-        let block = Block::bordered()
-            .title(title)
-            .border_style(border)
-            .style(base);
+        let block = self.outline(outline).block(title).style(base);
         self.diff_height = usize::from(block.inner(area).height);
         self.diff_rows = rows.len();
         // A shorter pane, on resize, can leave the line cursor below the view.
@@ -232,7 +227,20 @@ impl App {
         }
         match section.side {
             Some(side) => self.selected()?.side(side),
-            None => self.log.files.as_ref()?.selected(),
+            None => self.commit_file(),
+        }
+    }
+}
+
+impl DirFile {
+    /// Its status code: a worktree file's two letters, or a commit file's in yellow.
+    fn code(&self) -> Vec<Span<'static>> {
+        match self {
+            Self::Worktree(file) => file.code(),
+            Self::Commit(entry) => vec![Span::styled(
+                format!("{:<2}", entry.change.code()),
+                Color::Yellow,
+            )],
         }
     }
 }
@@ -255,7 +263,7 @@ impl Section {
         header.into_iter().chain(origin).collect()
     }
 
-    /// The diff as rows with the header of its hunk `selected` drawn in `highlight`, a line selection's `marks`
+    /// The diff as rows with the header of its hunk `selected` patched with `highlight`, a line selection's `marks`
     /// and its highlighting, or why it failed.
     fn body(
         &self,
@@ -269,7 +277,7 @@ impl Section {
                 .lines()
                 .map(|line| Line::styled(sanitise(line.as_bytes()), Style::new().red()))
                 .collect(),
-            Ok(diff) => diff.rows(selected, highlight, marks, painted),
+            Ok(diff) => diff.rows(selected, highlight, marks, painted, self.snapshots.code()),
         }
     }
 }
@@ -308,14 +316,15 @@ impl Marks {
 }
 
 impl FileDiff {
-    /// The diff as rows, with hunk `selected`'s header drawn in `highlight`, a line selection's `marks` and its
-    /// highlighting.
+    /// The diff as rows, with hunk `selected`'s header patched with `highlight`, a line selection's `marks` and its
+    /// highlighting. A hunk header is tagged and tinted as test code when `file` is, or the hunk is in a test.
     fn rows(
         &self,
         selected: Option<usize>,
         highlight: Style,
         marks: Option<&Marks>,
         painted: Painted,
+        file: Code,
     ) -> Vec<Line<'static>> {
         let dim = Style::new().dark_gray();
         let mode = self.mode.iter().map(|mode| {
@@ -333,11 +342,28 @@ impl FileDiff {
                 .iter()
                 .enumerate()
                 .flat_map(|(index, hunk)| {
-                    let style = match Some(index) == selected {
-                        true => highlight,
-                        false => Style::new().cyan(),
+                    let enclosing = painted.and_then(|(_, paint)| paint.enclosing.get(&index));
+                    let code = match (file, enclosing.map(|enclosing| enclosing.code)) {
+                        (Code::Test, _) | (_, Some(Code::Test)) => Code::Test,
+                        _ => Code::Other,
                     };
-                    let header = Line::styled(hunk.header(), style);
+                    let (colour, tag) = match code {
+                        Code::Test => (Style::new().yellow(), " [test]"),
+                        Code::Other => (Style::new().cyan(), ""),
+                    };
+                    let style = match Some(index) == selected {
+                        true => colour.patch(highlight),
+                        false => colour,
+                    };
+                    let context = match enclosing.filter(|enclosing| !enclosing.scopes.is_empty()) {
+                        Some(enclosing) => enclosing.scopes.join(&b" > "[..]),
+                        None => hunk.context().to_vec(),
+                    };
+                    let header = match context.as_slice() {
+                        [] => format!("{}{tag}", hunk.header()),
+                        context => format!("{}{tag} {}", hunk.header(), sanitise(context)),
+                    };
+                    let header = Line::styled(header, style);
                     let lines =
                         hunk.lines()
                             .iter()

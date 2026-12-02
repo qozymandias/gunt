@@ -22,7 +22,7 @@ use crate::{
         diff::{DiffLine, Hunk, LineKind, Side},
         status::Entry,
     },
-    nvim::{Client, Highlight, Span, Theme},
+    nvim::{Client, Code, Enclosing, Highlight, Span, Theme},
 };
 
 /// How many snapshots' highlighting the worker keeps; past it, only those of the last job are kept.
@@ -43,6 +43,9 @@ pub(crate) struct SectionPaint {
     pub(crate) new: HashMap<u32, Vec<Span>>,
     /// Whether a snapshot's filetype has no highlighter.
     pub(crate) plain: bool,
+    /// By hunk index in the section, what encloses the hunk's first changed line; a hunk in no definition and not
+    /// in test code, or whose snapshot nvim cannot parse, has no entry.
+    pub(crate) enclosing: HashMap<usize, Enclosing>,
 }
 
 impl SectionPaint {
@@ -141,19 +144,37 @@ impl Snapshots {
             new: Some(Snapshot::blob(commit, &entry.path)),
         }
     }
+
+    /// Whether its file is test code by its path: the new snapshot's, else the old one's.
+    pub(crate) fn code(&self) -> Code {
+        self.new
+            .as_ref()
+            .or(self.old.as_ref())
+            .map_or(Code::Other, |snapshot| Code::of(&snapshot.path))
+    }
 }
 
-/// A snapshot's lines to highlight: each 1-based number with the content the diff shows on it.
+/// A snapshot's lines to highlight: each 1-based number with the content the diff shows on it, and the hunks, by
+/// index in the section, whose first changed line is here, by that line's number.
 struct Lines {
     snapshot: Snapshot,
     lines: Vec<(u32, Vec<u8>)>,
+    anchors: Vec<(usize, u32)>,
 }
 
 impl Lines {
     /// `None` when there is nothing to highlight.
-    fn new(snapshot: Option<&Snapshot>, lines: Vec<(u32, Vec<u8>)>) -> Option<Self> {
+    fn new(
+        snapshot: Option<&Snapshot>,
+        lines: Vec<(u32, Vec<u8>)>,
+        anchors: Vec<(usize, u32)>,
+    ) -> Option<Self> {
         let snapshot = snapshot?.clone();
-        (!lines.is_empty()).then_some(Self { snapshot, lines })
+        (!lines.is_empty()).then_some(Self {
+            snapshot,
+            lines,
+            anchors,
+        })
     }
 }
 
@@ -165,24 +186,36 @@ struct SectionJob {
 
 impl SectionJob {
     fn of(section: &Section) -> Self {
+        let number = |line: &DiffLine| match line.kind {
+            LineKind::Removed => line.old,
+            LineKind::Added | LineKind::Context => line.new,
+        };
         let lines = |removed: bool| {
             section
                 .hunks()
                 .iter()
                 .flat_map(Hunk::lines)
                 .filter(|line| (line.kind == LineKind::Removed) == removed)
-                .filter_map(|line| {
-                    let number = match line.kind {
-                        LineKind::Removed => line.old,
-                        LineKind::Added | LineKind::Context => line.new,
-                    };
-                    Some((number?, line.content.clone()))
+                .filter_map(|line| Some((number(line)?, line.content.clone())))
+                .collect()
+        };
+        let anchors = |removed: bool| {
+            section
+                .hunks()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, hunk)| {
+                    let line = hunk
+                        .lines()
+                        .iter()
+                        .find(|line| line.kind != LineKind::Context)?;
+                    ((line.kind == LineKind::Removed) == removed).then_some((index, number(line)?))
                 })
                 .collect()
         };
         Self {
-            old: Lines::new(section.snapshots.old.as_ref(), lines(true)),
-            new: Lines::new(section.snapshots.new.as_ref(), lines(false)),
+            old: Lines::new(section.snapshots.old.as_ref(), lines(true), anchors(true)),
+            new: Lines::new(section.snapshots.new.as_ref(), lines(false), anchors(false)),
         }
     }
 }
@@ -229,10 +262,21 @@ struct Highlighted {
     /// The 0-based lines it was asked about.
     asked: HashSet<usize>,
     spans: HashMap<usize, Vec<Span>>,
+    /// The 0-based lines it was asked what encloses.
+    scoped: HashSet<usize>,
+    enclosing: HashMap<usize, Enclosing>,
     /// Its filetype has no highlighter.
     plain: bool,
     /// The last job that used it.
     job: u64,
+}
+
+/// One snapshot's part of a section's paint.
+#[derive(Default)]
+struct SidePaint {
+    spans: HashMap<u32, Vec<Span>>,
+    plain: bool,
+    enclosing: HashMap<usize, Enclosing>,
 }
 
 impl Painter {
@@ -264,12 +308,13 @@ impl Painter {
             .sections
             .into_iter()
             .map(|section| {
-                let (old, old_plain) = self.side(&job.client, section.old)?;
-                let (new, new_plain) = self.side(&job.client, section.new)?;
+                let old = self.side(&job.client, section.old)?;
+                let new = self.side(&job.client, section.new)?;
                 Ok(SectionPaint {
-                    old,
-                    new,
-                    plain: old_plain || new_plain,
+                    old: old.spans,
+                    new: new.spans,
+                    plain: old.plain || new.plain,
+                    enclosing: old.enclosing.into_iter().chain(new.enclosing).collect(),
                 })
             })
             .collect::<rootcause::Result<Vec<_>>>();
@@ -291,17 +336,14 @@ impl Painter {
         }
     }
 
-    /// The spans of `lines` by number, and whether the snapshot's filetype has no highlighter.
-    fn side(
-        &mut self,
-        client: &Client,
-        lines: Option<Lines>,
-    ) -> rootcause::Result<(HashMap<u32, Vec<Span>>, bool)> {
+    /// The spans of `lines` by number, whether the snapshot's filetype has no highlighter, and what encloses its
+    /// anchored hunks.
+    fn side(&mut self, client: &Client, lines: Option<Lines>) -> rootcause::Result<SidePaint> {
         let Some(lines) = lines else {
-            return Ok((HashMap::new(), false));
+            return Ok(SidePaint::default());
         };
         let Some(text) = lines.snapshot.read(&self.repo)? else {
-            return Ok((HashMap::new(), false));
+            return Ok(SidePaint::default());
         };
         let snapshot = text.split(|byte| *byte == b'\n').collect::<Vec<_>>();
         let matching = lines
@@ -312,32 +354,64 @@ impl Painter {
                 (snapshot.get(index) == Some(&content.as_slice())).then_some((number, index))
             })
             .collect::<Vec<_>>();
+        let matched = matching
+            .iter()
+            .map(|(_, index)| *index)
+            .collect::<HashSet<_>>();
+        let anchors = lines
+            .anchors
+            .into_iter()
+            .filter_map(|(hunk, number)| {
+                let index = usize::try_from(number).ok()?.checked_sub(1)?;
+                matched.contains(&index).then_some((hunk, index))
+            })
+            .collect::<Vec<_>>();
         let key = (lines.snapshot.path, text);
         let known = self.cache.get(&key);
+        let unknown = |index: &usize, asked: fn(&Highlighted) -> &HashSet<usize>| {
+            known.is_none_or(|known| !known.plain && !asked(known).contains(index))
+        };
         let missing = matching
             .iter()
             .map(|(_, index)| *index)
-            .filter(|index| known.is_none_or(|known| !known.plain && !known.asked.contains(index)))
+            .filter(|index| unknown(index, |known| &known.asked))
             .collect::<Vec<_>>();
-        let highlight = match missing.is_empty() {
+        let unscoped = anchors
+            .iter()
+            .map(|(_, index)| *index)
+            .filter(|index| unknown(index, |known| &known.scoped))
+            .collect::<Vec<_>>();
+        let highlight = match missing.is_empty() && unscoped.is_empty() {
             true => None,
-            false => Some(client.highlight(&key.0, &key.1, &Self::ranges(&missing))?),
+            false => Some(client.highlight(&key.0, &key.1, &Self::ranges(&missing), &unscoped)?),
         };
         let highlighted = self.cache.entry(key).or_default();
         highlighted.job = self.jobs;
         match highlight {
             None => {}
             Some(Highlight::NoHighlighter) => highlighted.plain = true,
-            Some(Highlight::Spans(spans)) => spans.into_iter().for_each(|span| {
-                highlighted.spans.entry(span.line).or_default().push(span);
-            }),
+            Some(Highlight::Parsed(parsed)) => {
+                parsed.spans.into_iter().for_each(|span| {
+                    highlighted.spans.entry(span.line).or_default().push(span);
+                });
+                highlighted.enclosing.extend(parsed.enclosing);
+            }
         }
         highlighted.asked.extend(missing);
+        highlighted.scoped.extend(unscoped);
         let spans = matching
             .into_iter()
             .filter_map(|(number, index)| Some((number, highlighted.spans.get(&index)?.clone())))
             .collect();
-        Ok((spans, highlighted.plain))
+        let enclosing = anchors
+            .into_iter()
+            .filter_map(|(hunk, index)| Some((hunk, highlighted.enclosing.get(&index)?.clone())))
+            .collect();
+        Ok(SidePaint {
+            spans,
+            plain: highlighted.plain,
+            enclosing,
+        })
     }
 
     /// Ascending `lines` as ranges of consecutive lines.
@@ -455,7 +529,7 @@ impl PaintLoader {
 
     /// Why no paint comes once the worker has stopped, which only a panic in it does.
     fn stopped() -> String {
-        "the highlighter stopped; restart gzy to highlight diffs".to_owned()
+        "the highlighter stopped; restart gunt to highlight diffs".to_owned()
     }
 }
 
@@ -499,14 +573,17 @@ mod tests {
         reason = "a list of one range of lines"
     )]
     fn expected(server: &mut Server, path: &str, text: &[u8], line: usize) -> Vec<Span> {
-        let Highlight::Spans(spans) = server
-            .highlight(Path::new(path), text, &[line - 1..line])
+        let Highlight::Parsed(parsed) = server
+            .highlight(Path::new(path), text, &[line - 1..line], &[])
             .unwrap()
         else {
             panic!("{path} has no highlighter");
         };
-        assert!(!spans.is_empty(), "the oracle has no spans to compare");
-        spans
+        assert!(
+            !parsed.spans.is_empty(),
+            "the oracle has no spans to compare"
+        );
+        parsed.spans
     }
 
     #[test]
@@ -596,6 +673,37 @@ mod tests {
         assert!(!section.new.contains_key(&1), "{:?}", section.new.get(&1));
         let text = b"local y = 22\nlocal k = 3\n";
         assert_eq!(section.new[&2], expected(&mut server, "a.lua", text, 2));
+    }
+
+    #[test]
+    fn a_hunks_scopes_are_those_of_its_first_changed_line_on_its_side() {
+        let repo = TempRepo::new();
+        let filler = (1..=8)
+            .map(|n| format!("local f{n} = {n}\n"))
+            .collect::<String>();
+        let file = |x: &str, z: &str| {
+            format!(
+                "function a()\n  local x = {x}\nend\n{filler}function b()\n  local y = 2\n{z}end\n"
+            )
+        };
+        repo.write("a.lua", file("1", ""));
+        repo.commit_all();
+        repo.write("a.lua", file("10", "  local z = 3\n"));
+        let server = started(&repo);
+        let diff = file_diff(&repo, "a.lua");
+
+        let paint = Painter::new(repo.repo())
+            .paint(PaintJob::new(server.client().unwrap(), 0, &diff))
+            .unwrap();
+
+        let scope = |line: &str| Enclosing {
+            scopes: vec![line.as_bytes().to_vec()],
+            code: crate::nvim::Code::Other,
+        };
+        assert_eq!(
+            paint.sections[0].enclosing,
+            HashMap::from([(0, scope("function a()")), (1, scope("function b()"))])
+        );
     }
 
     #[test]

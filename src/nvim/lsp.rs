@@ -1,4 +1,4 @@
-//! The nvim server's language server clients and their `$/progress` work, as gzy.lua's `watch_lsp` reports them.
+//! The nvim server's language server clients and their `$/progress` work, as gunt.lua's `watch_lsp` reports them.
 
 use nvim_rs::Value;
 use rootcause::prelude::*;
@@ -28,7 +28,7 @@ pub struct Task {
 }
 
 impl LspClient {
-    /// Reads the arguments of a `gzy_lsp` notification: one list of clients.
+    /// Reads the arguments of a `gunt_lsp` notification: one list of clients.
     pub(super) fn list(args: &[Value]) -> rootcause::Result<Vec<Self>> {
         match args {
             [Value::Array(clients)] => clients.iter().map(Self::read).collect(),

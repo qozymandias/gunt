@@ -1,4 +1,4 @@
--- gzy's helpers inside its nvim server, loaded over RPC as the `gzy` module.
+-- gunt's helpers inside its nvim server, loaded over RPC as the `gunt` module.
 
 local M = {}
 
@@ -8,10 +8,10 @@ local unwritable = { nofile = true, nowrite = true, terminal = true, prompt = tr
 -- Bumped by each prepare_attach, so an edit already scheduled for an earlier attach can tell it is stale.
 local attach_generation = 0
 
--- Sends the `gzy_entered` notification on channel `chan` once startup has finished (VimEnter).
+-- Sends the `gunt_entered` notification on channel `chan` once startup has finished (VimEnter).
 function M.notify_entered(chan)
   local function notify()
-    vim.rpcnotify(chan, 'gzy_entered')
+    vim.rpcnotify(chan, 'gunt_entered')
   end
   if vim.v.vim_did_enter == 1 then
     notify()
@@ -40,7 +40,7 @@ local function record_progress(data)
   lsp_tasks[data.client_id] = tasks
   local token = data.params.token
   if value.kind == 'begin' or (value.kind == 'report' and not tasks[token]) then
-    -- A report for an unknown token began before gzy listened; nvim carries the begin's title over to it.
+    -- A report for an unknown token began before gunt listened; nvim carries the begin's title over to it.
     lsp_begun = lsp_begun + 1
     tasks[token] = { title = value.title or '', begun = lsp_begun }
   end
@@ -93,7 +93,7 @@ local function lsp_summary(on_listed)
   return summary
 end
 
--- Sends `gzy_lsp` with the LSP summary on channel `chan` now and whenever a client attaches, detaches, reports
+-- Sends `gunt_lsp` with the LSP summary on channel `chan` now and whenever a client attaches, detaches, reports
 -- progress or exits. Never calls vim.lsp.status(), which would take the progress messages from the user's statusline.
 function M.watch_lsp(chan)
   local notify
@@ -113,7 +113,8 @@ function M.watch_lsp(chan)
       if not warned then
         warned = true
         vim.notify(
-          'gzy: this nvim has no Client._on_exit_cbs, so a stopped LSP client can stay in gzy until the next LSP event',
+          'gunt: this nvim has no Client._on_exit_cbs, so a stopped LSP client can stay in gunt until the next LSP '
+            .. 'event',
           vim.log.levels.WARN
         )
       end
@@ -126,9 +127,9 @@ function M.watch_lsp(chan)
     end)
   end
   notify = function()
-    vim.rpcnotify(chan, 'gzy_lsp', lsp_summary(hook_exit))
+    vim.rpcnotify(chan, 'gunt_lsp', lsp_summary(hook_exit))
   end
-  local group = vim.api.nvim_create_augroup('gzy_lsp', {})
+  local group = vim.api.nvim_create_augroup('gunt_lsp', {})
   vim.api.nvim_create_autocmd({ 'LspAttach', 'LspDetach' }, { group = group, callback = notify })
   vim.api.nvim_create_autocmd('LspProgress', {
     group = group,
@@ -167,7 +168,7 @@ local stall_events_kept = 50
 -- Held so the timer is never collected.
 local stall_timer
 
--- Sends `gzy_stall` on channel `chan`, with the delay in ms and the autocmd events since the last check (event,
+-- Sends `gunt_stall` on channel `chan`, with the delay in ms and the autocmd events since the last check (event,
 -- match, ms after that check), whenever a check scheduled every 100ms runs 200ms or more late. The uv timer stops
 -- along with the main loop it runs on, so the delay is the gap between checks less the interval.
 function M.watch_stalls(chan)
@@ -177,7 +178,7 @@ function M.watch_stalls(chan)
     return math.floor((now - last) / 1e6)
   end
   vim.api.nvim_create_autocmd(stall_events, {
-    group = vim.api.nvim_create_augroup('gzy_stall', {}),
+    group = vim.api.nvim_create_augroup('gunt_stall', {}),
     callback = function(args)
       table.insert(events, string.format('%s %s +%dms', args.event, args.match, since_last(vim.uv.hrtime())))
       if #events > stall_events_kept then
@@ -191,7 +192,7 @@ function M.watch_stalls(chan)
       local now = vim.uv.hrtime()
       local late = since_last(now) - stall_interval
       if late >= stall_threshold then
-        vim.rpcnotify(chan, 'gzy_stall', late, events)
+        vim.rpcnotify(chan, 'gunt_stall', late, events)
       end
       events = {}
       last = now
@@ -201,10 +202,10 @@ end
 
 -- Loads the first readable file of each filetype among `paths` into a hidden, unlisted buffer, so the user's
 -- FileType autocmds start its LSP before any `e`. Returns at once; each file loads in its own scheduled step, so
--- gzy's requests run in between. A file with an existing swap file is unloaded again for `e` to show the swap
+-- gunt's requests run in between. A file with an existing swap file is unloaded again for `e` to show the swap
 -- dialog, which bufload() skips.
 function M.warm(paths)
-  local group = vim.api.nvim_create_augroup('gzy_warm', { clear = false })
+  local group = vim.api.nvim_create_augroup('gunt_warm', { clear = false })
   -- With no UI attached an error would land unseen in :messages, so it waits for the next UI, as `nvim <file>`
   -- would show it.
   local function report(message)
@@ -246,11 +247,11 @@ function M.warm(paths)
     if taken then
       local unloaded, unload_err = pcall(vim.cmd.bunload, { args = { buf }, bang = true })
       if not unloaded then
-        report('gzy: unloading ' .. path .. ': ' .. tostring(unload_err))
+        report('gunt: unloading ' .. path .. ': ' .. tostring(unload_err))
       end
     end
     if not ok then
-      report('gzy: warming ' .. path .. ': ' .. tostring(err))
+      report('gunt: warming ' .. path .. ': ' .. tostring(err))
     end
     if taken or not ok then
       return false
@@ -320,11 +321,11 @@ function M.write_all()
   end
 end
 
--- Maps <leader>gg back to gzy and runs the quit override. Returns whether <leader>gg was already mapped.
+-- Maps <leader>gg back to gunt and runs the quit override. Returns whether <leader>gg was already mapped.
 function M.set_up(quit_override)
-  local desc = 'gzy: back to gzy'
+  local desc = 'gunt: back to gunt'
   local existing = vim.fn.maparg('<leader>gg', 'n', false, true)
-  -- gzy's own from an earlier set-up gzy never heard back from, when a cancelled switch left it to run late.
+  -- gunt's own from an earlier set-up gunt never heard back from, when a cancelled switch left it to run late.
   local replaced = next(existing) ~= nil and existing.desc ~= desc
   vim.keymap.set('n', '<leader>gg', '<Cmd>detach<CR>', { desc = desc })
   assert(loadstring(quit_override, '=quit.lua'))()
@@ -332,10 +333,10 @@ function M.set_up(quit_override)
 end
 
 -- Opens `path` once the next UI attaches, with the cursor on `line` when given, so a swap file prompt shows in that
--- UI rather than blocking gzy's request. Returns the address the UI attaches to.
+-- UI rather than blocking gunt's request. Returns the address the UI attaches to.
 function M.prepare_attach(path, line)
   -- Cleared each time, so an attach that never happened leaves no edit behind for a later one.
-  local group = vim.api.nvim_create_augroup('gzy_edit', { clear = true })
+  local group = vim.api.nvim_create_augroup('gunt_edit', { clear = true })
   attach_generation = attach_generation + 1
   local generation = attach_generation
   if path then
@@ -346,7 +347,7 @@ function M.prepare_attach(path, line)
       -- loading plugins) leaves did_filetype() set through BufRead, so detection, ftplugins and LSP skip the file.
       callback = function()
         vim.schedule(function()
-          -- Dropped once superseded, or with no UI left: a swap file dialog would then block gzy's next request.
+          -- Dropped once superseded, or with no UI left: a swap file dialog would then block gunt's next request.
           if generation == attach_generation and #vim.api.nvim_list_uis() > 0 then
             M.edit(path, line)
           end
@@ -414,7 +415,7 @@ end
 
 -- Opens `path` as :edit would, keeping the cursor nvim remembers for it unless `line` is given, which is clamped to
 -- the buffer; :buffer rather than :edit, which refuses (E37) when the file is the current, modified buffer. Then
--- fires `User GzyEdit` with the file current, for config that would run at VimEnter for `nvim <file>`: gzy's nvim
+-- fires `User GuntEdit` with the file current, for config that would run at VimEnter for `nvim <file>`: gunt's nvim
 -- reached VimEnter with no file.
 function M.edit(path, line)
   local buf = vim.fn.bufadd(path)
@@ -428,12 +429,12 @@ function M.edit(path, line)
     end
   end
   if buf == vim.api.nvim_get_current_buf() then
-    -- Set before GzyEdit, which may open a window (a file explorer) and move into it.
+    -- Set before GuntEdit, which may open a window (a file explorer) and move into it.
     if line then
       local last = vim.api.nvim_buf_line_count(buf)
       vim.api.nvim_win_set_cursor(0, { math.min(line, last), 0 })
     end
-    vim.api.nvim_exec_autocmds('User', { pattern = 'GzyEdit', modeline = false })
+    vim.api.nvim_exec_autocmds('User', { pattern = 'GuntEdit', modeline = false })
   end
 end
 
@@ -616,11 +617,80 @@ end
 
 local utf8_bom = '\239\187\191'
 
+-- Words in a node type, such as function_item or class_definition, that make it a scope.
+local scope_words = {
+  ['function'] = true,
+  method = true,
+  class = true,
+  impl = true,
+  trait = true,
+  struct = true,
+  enum = true,
+  interface = true,
+  module = true,
+  mod = true,
+  namespace = true,
+}
+
+-- Whether a node of `type` is a definition a hunk can be inside: grammars name these <words>_item,
+-- <words>_definition or <words>_declaration, with a word such as function or class among the words. A heuristic,
+-- not a query, as no query nvim ships names them for every language.
+local function is_scope(type)
+  local words = vim.split(type, '_', { plain = true })
+  local last = table.remove(words)
+  return (last == 'item' or last == 'definition' or last == 'declaration')
+    and vim.iter(words):any(function(word)
+      return scope_words[word] == true
+    end)
+end
+
+-- Whether a definition named `name` is test code by the usual conventions: named test or tests (a Rust test module),
+-- or test then _ or a capital (test_x in Python and Rust, TestX in Go, testX in JUnit 3). Only the name's last part
+-- counts, so M.test_x and M:test_x are tests too.
+local function is_test_name(name)
+  local last = name:match('[%w_]+$') or ''
+  local lower = last:lower()
+  return lower == 'test' or lower == 'tests' or last:match('^[Tt]est[_%u]') ~= nil
+end
+
+-- What encloses `row` (0-based) of `lines` in `buf`: {lines, test}, the first line of each scope enclosing it and
+-- starting above it, outermost first, trimmed of an opening brace (the host language's, then those of the innermost
+-- language injected there), and whether any scope around it, including one starting on it, is named as a test.
+local function enclosing(parser, buf, lines, row)
+  local line = lines[row + 1] or ''
+  local col = (line:find('%S') or 1) - 1
+  local range = { row, col, row, col }
+  local found, test = {}, false
+  local function walk(tree)
+    local node = tree:named_node_for_range(range, { ignore_injections = true })
+    local scopes = {}
+    while node do
+      local start = node:start()
+      if is_scope(node:type()) then
+        if start < row then
+          table.insert(scopes, 1, (vim.trim(lines[start + 1]):gsub('%s*{$', '')))
+        end
+        local name = node:field('name')[1]
+        test = test or (name ~= nil and is_test_name(vim.treesitter.get_node_text(name, buf)))
+      end
+      node = node:parent()
+    end
+    vim.list_extend(found, scopes)
+  end
+  walk(parser)
+  local injected = parser:language_for_range(range)
+  if injected ~= parser then
+    walk(injected)
+  end
+  return { found, test }
+end
+
 -- Highlights `ranges` ({first, last} rows, 0-based, last exclusive) of `text` as the contents of `path`, as nvim's
--- treesitter highlighter draws them under the current colourscheme. Returns a list of
--- {row, start_col, end_col, fg, bg, bold, italic, underline, reverse} spans with byte columns into `text` and nil
--- for a default colour, or nil when the file's filetype has no parser with highlights.
-local function highlight(path, text, ranges)
+-- treesitter highlighter draws them under the current colourscheme, with the scopes enclosing each of `scope_rows`.
+-- Returns {spans, scopes}: a list of {row, start_col, end_col, fg, bg, bold, italic, underline, reverse} spans with
+-- byte columns into `text` and nil for a default colour, then a list of {row, lines} for the rows inside any scope
+-- (see `scopes`). nil when the file's filetype has no parser with highlights.
+local function highlight(path, text, ranges, scope_rows)
   local buf = vim.api.nvim_create_buf(false, true)
   local ok, result = pcall(function()
     -- nvim reads a file without its UTF-8 byte order mark when 'fileencodings' includes ucs-bom.
@@ -661,24 +731,40 @@ local function highlight(path, text, ranges)
         line_spans(row, lines[row + 1], by_row[row] or {}, attrs, spans)
       end
     end
-    return vim
-      .iter(spans)
-      :map(function(span)
-        local style = span.style
-        local shift = span[1] == 0 and skipped or 0
-        return {
-          span[1],
-          span[2] + shift,
-          span[3] + shift,
-          style.fg or vim.NIL,
-          style.bg or vim.NIL,
-          style.bold,
-          style.italic,
-          style.underline,
-          style.reverse,
-        }
+    local enclosing = vim
+      .iter(scope_rows or {})
+      :filter(function(row)
+        return row < #lines
+      end)
+      :map(function(row)
+        local around = enclosing(parser, buf, lines, row)
+        return { row, around[1], around[2] }
+      end)
+      :filter(function(row)
+        return #row[2] > 0 or row[3]
       end)
       :totable()
+    return {
+      vim
+        .iter(spans)
+        :map(function(span)
+          local style = span.style
+          local shift = span[1] == 0 and skipped or 0
+          return {
+            span[1],
+            span[2] + shift,
+            span[3] + shift,
+            style.fg or vim.NIL,
+            style.bg or vim.NIL,
+            style.bold,
+            style.italic,
+            style.underline,
+            style.reverse,
+          }
+        end)
+        :totable(),
+      enclosing,
+    }
   end)
   vim.api.nvim_buf_delete(buf, { force = true })
   if not ok then
@@ -688,10 +774,10 @@ local function highlight(path, text, ranges)
 end
 
 -- `highlight` with every autocommand ignored, so the scratch buffer starts no plugin or LSP client.
-function M.highlight(path, text, ranges)
+function M.highlight(path, text, ranges, scope_rows)
   local eventignore = vim.o.eventignore
   vim.o.eventignore = 'all'
-  local ok, result = pcall(highlight, path, text, ranges)
+  local ok, result = pcall(highlight, path, text, ranges, scope_rows)
   vim.o.eventignore = eventignore
   if not ok then
     error(result, 0)

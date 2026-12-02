@@ -7,10 +7,10 @@ use ratatui::{
     layout::{Constraint, Rect},
     style::Style,
     text::Line,
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Clear, Paragraph},
 };
 
-use super::sanitise;
+use super::{Outline, sanitise};
 use crate::app::{App, QuitPrompt};
 
 const KEYS: &str = "w write all  d discard and quit  r return";
@@ -27,7 +27,7 @@ impl App {
             Constraint::Length(u16::try_from(width).unwrap_or(u16::MAX)),
             Constraint::Length(u16::try_from(height).unwrap_or(u16::MAX)),
         );
-        let block = Block::bordered().title(" Unsaved changes in nvim ");
+        let block = Outline::Focused.block(" Unsaved changes in nvim ");
         frame.render_widget(Clear, popup);
         frame.render_widget(Paragraph::new(lines).block(block), popup);
     }

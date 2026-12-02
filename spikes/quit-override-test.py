@@ -153,11 +153,11 @@ def pump(fd, seconds, until_exit_pid=None):
 
 # Unnamed buffers show as [No Name] so a dirty one is not mistaken for none at all.
 PROBE = """
-GzyProbe = {}
+GuntProbe = {}
 local function bufs(pred)
     return vim.iter(vim.api.nvim_list_bufs()):filter(pred)
 end
-function GzyProbe.modified()
+function GuntProbe.modified()
     return table.concat(bufs(function(b)
         return vim.bo[b].modified and (vim.bo[b].buftype == "" or vim.bo[b].buftype == "acwrite")
     end):map(function(b)
@@ -165,7 +165,7 @@ function GzyProbe.modified()
         return name == "" and "[No Name]" or name
     end):totable(), " ")
 end
-function GzyProbe.unnamed_text()
+function GuntProbe.unnamed_text()
     return table.concat(bufs(function(b)
         return vim.api.nvim_buf_get_name(b) == "" and vim.bo[b].buftype == ""
     end):map(function(b)
@@ -183,7 +183,7 @@ def read(work, name):
 
 
 def run_case(candidate, config, setup, keys):
-    work = tempfile.mkdtemp(prefix="gzy-quit-")
+    work = tempfile.mkdtemp(prefix="gunt-quit-")
     sock = os.path.join(work, "nvim.sock")
     with open(os.path.join(work, "a.txt"), "w") as f:
         f.write("orig\n")
@@ -237,8 +237,8 @@ def run_case(candidate, config, setup, keys):
         # Floats (notifications, pickers) come and go with plugins; only the layout matters here.
         wins = int(rpc(sock, "len(filter(range(1, winnr('$')), {_, n -> win_gettype(n) != 'popup'}))")) \
             if alive else None
-        modified = rpc(sock, "luaeval('GzyProbe.modified()')") if alive else None
-        unnamed = rpc(sock, "luaeval('GzyProbe.unnamed_text()')") if alive else None
+        modified = rpc(sock, "luaeval('GuntProbe.modified()')") if alive else None
+        unnamed = rpc(sock, "luaeval('GuntProbe.unnamed_text()')") if alive else None
         a_text = rpc(sock, "join(getbufline(bufnr('a.txt'), 1, '$'), ' ')") if alive else None
         layout_kept = rpc(sock, "winrestcmd()") == layout if alive else None
         errmsg = rpc(sock, "v:errmsg") if alive else None

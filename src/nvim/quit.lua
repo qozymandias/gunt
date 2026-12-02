@@ -1,4 +1,4 @@
--- Quitting the last window detaches the UI instead of stopping gzy's nvim server. Run by gzy's set-up once the
+-- Quitting the last window detaches the UI instead of stopping gunt's nvim server. Run by gunt's set-up once the
 -- user's config has loaded. Checked against a real remote UI by spikes/quit-override-test.py; the mechanism and
 -- its limits are in docs/spikes/quit-override.md.
 --
@@ -16,11 +16,11 @@
 --   'confirm' or :confirm    nvim's save dialog for any the autowrite did not save, one buffer at a time in
 --                            nvim's order
 --   otherwise                left alone, so nvim refuses with E37/E162 as usual
---   vim.cmd("q!") etc.       command unknown, left alone: nvim stops the server and gzy restarts it cold
+--   vim.cmd("q!") etc.       command unknown, left alone: nvim stops the server and gunt restarts it cold
 -- A command line counts only when its quit is the last command and the only quit; `:q! | q` is unknown.
 -- The UI detaches only once no modified buffer is left; a failed write or a cancelled dialog stays attached.
 
-local group = vim.api.nvim_create_augroup('gzy_quit_override', { clear = true })
+local group = vim.api.nvim_create_augroup('gunt_quit_override', { clear = true })
 
 -- The quit command about to run, when it came from the command line, ZZ or ZQ.
 local pending
@@ -232,7 +232,7 @@ local function swap_window()
     vim.o[name] = value
   end)
   if not ok then
-    -- The quit goes ahead and stops the server; the error is the only sign before gzy restarts it cold.
+    -- The quit goes ahead and stops the server; the error is the only sign before gunt restarts it cold.
     error(err, 0)
   end
   vim.cmd(layout)
@@ -279,9 +279,9 @@ vim.api.nvim_create_autocmd('CmdlineLeave', {
 })
 
 -- ZZ and ZQ run `x` and `q!` without the command line. noremap, so the builtin still runs; a user's own
--- mapping is left alone and its quits count as unknown. gzy's own from an earlier run is replaced: it remembers
+-- mapping is left alone and its quits count as unknown. gunt's own from an earlier run is replaced: it remembers
 -- into that run's `pending`, which this run's QuitPre never reads.
-local desc = 'gzy: detach instead of stopping the server on the last window'
+local desc = 'gunt: detach instead of stopping the server on the last window'
 vim.iter({ ZZ = { name = 'xit', bang = false }, ZQ = { name = 'quit', bang = true } }):each(function(lhs, cmd)
   local existing = vim.fn.maparg(lhs, 'n', false, true)
   if next(existing) == nil or existing.desc == desc then
@@ -309,7 +309,7 @@ vim.api.nvim_create_autocmd('ExitPre', {
   callback = function()
     local cmd = current or {}
     current = nil
-    -- gzy stops the server over RPC with no UI attached; that quit must go through.
+    -- gunt stops the server over RPC with no UI attached; that quit must go through.
     if #vim.api.nvim_list_uis() == 0 then
       return
     end

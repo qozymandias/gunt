@@ -1,4 +1,4 @@
-//! The laws in specs/gzy_laws.md, against real git. Each test names its law's ID.
+//! The laws in specs/gunt_laws.md, against real git. Each test names its law's ID.
 
 use std::{path::Path, process::Command};
 

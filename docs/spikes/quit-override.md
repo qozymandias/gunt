@@ -31,7 +31,7 @@ Answer: yes. `spikes/quit-override.lua` (`ExitPre`), checked with nvim 0.12.4 ag
 | `:q!`, `ZQ`, `:wq!`, `:x!`        | shown buffers reverted; hidden ones follow the rows below (nvim checks them) |
 | `'autowriteall'`, `'confirm'`, `:confirm` | per buffer (see below): autowrite if set, then nvim's dialog |
 | otherwise (`:q`, `:qa`, `:x`, ...) | left alone: nvim refuses (E37/E162), UI stays |
-| quit not identified (see below)   | left alone: server may stop, gzy restarts it cold (accepted fallback) |
+| quit not identified (see below)   | left alone: server may stop, gunt restarts it cold (accepted fallback) |
 
   Per buffer means nvim's order (current, this tab page, other tab pages, the rest), the dialog only for one
   still modified and only when confirming, stopping at the first left modified. Dialog answers as nvim: Yes
@@ -44,7 +44,7 @@ Answer: yes. `spikes/quit-override.lua` (`ExitPre`), checked with nvim 0.12.4 ag
   no modified writable buffer is left. Writes are `:silent` (errors and nvim's dialogs still show): a
   "written" message after a dialog otherwise holds a hit-enter prompt that delays the detach.
 
-- **No UI attached** (gzy stopping the server over RPC): not intercepted.
+- **No UI attached** (gunt stopping the server over RPC): not intercepted.
 
 ## Results
 
@@ -103,7 +103,7 @@ Rejected: cmdline abbreviations plus `ZZ`/`ZQ` maps (`spikes/quit-override-abbre
 - `E173` (more files in the argument list) is bypassed for unmodified quits.
 - Plugins keyed by window id see a new window.
 - If the swap itself throws (window too small even with zero minimums), the error shows and the quit goes
-  ahead: the server stops and gzy restarts it cold.
+  ahead: the server stops and gunt restarts it cold.
 - Undo history survives a revert (`:edit!` and emptying are undoable), so discarded text is recoverable with
   `u`, unlike after a real exit.
 - Commands after a quit on the same line (`:qa | echo 1`) still run when the quit is cancelled or refused, as

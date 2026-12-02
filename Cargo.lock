@@ -640,7 +640,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "gzy"
+name = "gunt"
 version = "0.1.0"
 dependencies = [
  "crossterm",

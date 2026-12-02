@@ -1,4 +1,4 @@
-# gzy v1 tasks
+# gunt v1 tasks
 
 Plan: `tasks/plan.md`. Every task also clears: `cargo fmt --check`, `cargo clippy --all-targets -- -D
 warnings`, `cargo test` (from T3 on).
@@ -10,9 +10,9 @@ warnings`, `cargo test` (from T3 on).
 **Description:** A script that starts `nvim --headless --listen` with the user's config, maps `<leader>gg` to
 `:detach`, and loops attach/detach in the user's real terminal, measuring proxies for spec criterion 2's end
 points. The remote-ui client runs under macOS `script -r`, whose per-chunk timestamps are microsecond
-resolution (checked). The gzy-to-nvim proxy runs from the cursor-positioning RPC to the first output chunk
+resolution (checked). The gunt-to-nvim proxy runs from the cursor-positioning RPC to the first output chunk
 containing the fixture's marker line: it does not prove the whole frame or the final cursor position has
-been written, nor include gzy's key handling. The nvim-to-gzy end point is the detach handler to a stand-in
+been written, nor include gunt's key handling. The nvim-to-gunt end point is the detach handler to a stand-in
 full-screen redraw completing after client exit. `UIEnter` is logged as a diagnostic only. The full criterion
 2 measurement stays with T16. macOS only: all three target terminals run there, and perl (shipped with
 macOS) parses the binary recording.
@@ -57,12 +57,12 @@ than exit the server, without breaking those commands on non-last windows or in 
 ### T3: Crate scaffold
 
 **Description:** Library crate plus thin binary, dependencies from the spec's Tech Stack, licence files,
-`gzy [path]` resolving the repo root via `git rev-parse --show-toplevel`. `Repo` runs every git command with
+`gunt [path]` resolving the repo root via `git rev-parse --show-toplevel`. `Repo` runs every git command with
 `--literal-pathspecs`, so a selected path never expands as a glob.
 
 **Acceptance criteria:**
 - [x] `cargo build` succeeds; dependencies match the spec's Tech Stack (no others)
-- [x] `gzy` outside a repo exits non-zero with `not a git repository: <path>`
+- [x] `gunt` outside a repo exits non-zero with `not a git repository: <path>`
 - [x] `LICENSE-MIT`, `LICENSE-APACHE` present; `license = "MIT OR Apache-2.0"` in `Cargo.toml`
 - [x] No git subcommand newer than git 2.15 (the minimum, checked at startup) is used anywhere (e.g. no `git restore`)
 
@@ -171,22 +171,22 @@ destination paths. A merge conflict is refused with a message; resolving it is l
 ### T8: nvim server lifecycle
 
 **Description:** `Server` checks `nvim --version` >= 0.11, spawns `nvim --embed --headless` in the
-background, loads `gzy.lua`, waits for `v:vim_did_enter` when first needed, puts a timeout on every request
-gzy blocks on, stops on exit, and runs the modified-buffer prompt before a normal quit. Closing the RPC pipe
+background, loads `gunt.lua`, waits for `v:vim_did_enter` when first needed, puts a timeout on every request
+gunt blocks on, stops on exit, and runs the modified-buffer prompt before a normal quit. Closing the RPC pipe
 ends nvim, so panic and signals need no handler. Until T9, "return" in the prompt only dismisses it.
 
 **Acceptance criteria:**
 - [x] nvim < 0.11 or missing: clear error and non-zero exit
-- [x] No nvim process left after quit, panic, SIGTERM or SIGKILL (integration test kills gzy)
+- [x] No nvim process left after quit, panic, SIGTERM or SIGKILL (integration test kills gunt)
 - [x] Quit with a modified buffer offers return / write all / discard; nothing is stopped until chosen
-- [ ] gzy draws before nvim finishes starting; a quit before then stops nvim without asking (built, not
+- [ ] gunt draws before nvim finishes starting; a quit before then stops nvim without asking (built, not
   tested: needs a deliberately slow nvim startup)
 
 **Verification:**
 - [x] `cargo test --test server` (uses `Config::Clean`, i.e. `nvim --clean -n`)
 
 **Dependencies:** T6
-**Files likely touched:** `src/nvim/mod.rs`, `src/nvim/gzy.lua`, `src/app.rs`, `tests/server.rs`
+**Files likely touched:** `src/nvim/mod.rs`, `src/nvim/gunt.lua`, `src/app.rs`, `tests/server.rs`
 **Estimated scope:** M
 
 ### T9: `e` and return round trip (unstaged pane)
@@ -209,7 +209,7 @@ overrode a mapping), apply T2's quit mechanism, and on return select `hunk_at` f
 Hunks are selected in the diff pane: `enter` moves the keys there, `j`/`k` pick a hunk, `esc` goes back.
 
 **Dependencies:** T2, T5, T8
-**Files likely touched:** `src/switch.rs`, `src/nvim/gzy.lua`, `src/app.rs`
+**Files likely touched:** `src/switch.rs`, `src/nvim/gunt.lua`, `src/app.rs`
 **Estimated scope:** M
 
 ### T10: Staged-pane and dirty-buffer mapping
@@ -233,13 +233,13 @@ cursor placement; the return direction (buffer -> disk, worktree -> index) stays
   landing parts are superseded: `e` places no cursor)
 
 **Dependencies:** T9
-**Files likely touched:** `src/switch.rs`, `src/git/diff.rs`, `src/nvim/gzy.lua`, `tests/dirty_buffer.rs`
+**Files likely touched:** `src/switch.rs`, `src/git/diff.rs`, `src/nvim/gunt.lua`, `tests/dirty_buffer.rs`
 **Estimated scope:** M
 
 ### T11: Hunk extmarks (removed)
 
-Built, then removed at the user's request: the gzy view owns everything git, and nvim stays as plain as
-`nvim <file>`. gzy puts no signs, highlights or virtual lines in nvim, and `e` places no cursor.
+Built, then removed at the user's request: the gunt view owns everything git, and nvim stays as plain as
+`nvim <file>`. gunt puts no signs, highlights or virtual lines in nvim, and `e` places no cursor.
 
 ## Checkpoint 2
 - [ ] Stories 4 and 5 pass manually with a real config; no leaks after quit, panic, SIGTERM
@@ -262,7 +262,7 @@ test compares against an RGB test UI's `grid_line`/`hl_attr_define` cells.
 - [x] `cargo test --test highlight`
 
 **Dependencies:** T8
-**Files likely touched:** `src/nvim/highlight.rs`, `src/nvim/gzy.lua`, `tests/highlight.rs`,
+**Files likely touched:** `src/nvim/highlight.rs`, `src/nvim/gunt.lua`, `tests/highlight.rs`,
 `tests/support/rgb_ui.rs`
 **Estimated scope:** M
 
@@ -295,7 +295,7 @@ the title.
 ### T14: Patch generator and staging laws
 
 **Description:** Given a `FileDiff` and a line selection, build a patch for `git apply --cached` (stage) or
-`--cached --reverse` (unstage). Write `specs/gzy_laws.md` and proptest laws `STAGE-ROUNDTRIP`,
+`--cached --reverse` (unstage). Write `specs/gunt_laws.md` and proptest laws `STAGE-ROUNDTRIP`,
 `STAGE-ALL`, `STAGE-ISOLATION`, `STAGE-SUBSET` per the spec.
 
 **Acceptance criteria:**
@@ -310,7 +310,7 @@ the title.
 - [x] `cargo test git::patch`
 
 **Dependencies:** T5
-**Files touched:** `src/git/patch.rs`, `src/git/patch/laws.rs`, `specs/gzy_laws.md`, `src/git/mod.rs`
+**Files touched:** `src/git/patch.rs`, `src/git/patch/laws.rs`, `specs/gunt_laws.md`, `src/git/mod.rs`
 (`CommandExt::feed`), `src/test_support.rs`
 **Estimated scope:** M
 
@@ -364,8 +364,8 @@ Unstaged -> Staged -> Terminal, BackTab reverses. The event loop polls with a 16
 event or new pty output, resizing the pty to the pane. Shell started in `App::new`.
 
 **Acceptance criteria:**
-- [x] Focus cycle and gzy keys on the focused-but-not-entered terminal (`q`, `e` on the last list file)
-- [x] Output appears without a key press; resizing gzy resizes the shell
+- [x] Focus cycle and gunt keys on the focused-but-not-entered terminal (`q`, `e` on the last list file)
+- [x] Output appears without a key press; resizing gunt resizes the shell
 
 **Verification:**
 - [x] `cargo test app`, live tmux check
@@ -398,12 +398,12 @@ Leaving refreshes status and diff. Status line hint; cursor shown only in input 
 and reaps the shell. The shell and its output survive an `e` round trip.
 
 **Acceptance criteria:**
-- [x] Spec criterion 8 walked through live in tmux, including SIGKILL of gzy leaving no shell
+- [x] Spec criterion 8 walked through live in tmux, including SIGKILL of gunt leaving no shell
 - [x] Switch latency (criterion 2) re-measured with the shell running
 
 **Verification:**
 - [x] `cargo test`, live tmux walk-through, switch latency timed black-box in tmux (the spike times a stand-in,
-  not gzy, so it cannot show the shell's cost)
+  not gunt, so it cannot show the shell's cost)
 
 **Dependencies:** T21
 **Files likely touched:** `src/app.rs`, `src/terminal.rs`, `src/ui/terminal_view.rs`
@@ -413,7 +413,7 @@ and reaps the shell. The shell and its output survive an `e` round trip.
 
 ### T23: LSP progress in the status line
 
-**Description:** nvim pushes the server's LSP clients and their `$/progress` tasks to gzy, which shows them at
+**Description:** nvim pushes the server's LSP clients and their `$/progress` tasks to gunt, which shows them at
 the right end of the status line and redraws when they change.
 
 **Acceptance criteria:**
@@ -428,12 +428,12 @@ the right end of the status line and redraws when they change.
 - [x] `cargo test` (a fake in-process LSP client drives the nvim side), status line snapshots, live run
 
 **Dependencies:** T8
-**Files likely touched:** `src/nvim/gzy.lua`, `src/nvim/mod.rs`, `src/nvim/lsp.rs`, `src/app.rs`, `src/ui/mod.rs`
+**Files likely touched:** `src/nvim/gunt.lua`, `src/nvim/mod.rs`, `src/nvim/lsp.rs`, `src/app.rs`, `src/ui/mod.rs`
 **Estimated scope:** S
 
 ### T24: Warm the LSP at launch
 
-**Description:** Once the server has started, gzy has it load the first changed file of each filetype, unlisted
+**Description:** Once the server has started, gunt has it load the first changed file of each filetype, unlisted
 and unshown, so the user's config starts that LSP client before any `e` (SPEC "LSP warm-up").
 
 **Acceptance criteria:**
@@ -448,7 +448,7 @@ and unshown, so the user's config starts that LSP client before any `e` (SPEC "L
 - [x] `cargo test` (fake LSP client enabled for a filetype; a second nvim holding a swap file)
 
 **Dependencies:** T23
-**Files likely touched:** `src/nvim/gzy.lua`, `src/nvim/mod.rs`, `src/app.rs`
+**Files likely touched:** `src/nvim/gunt.lua`, `src/nvim/mod.rs`, `src/app.rs`
 **Estimated scope:** S
 
 ## Phase 5d: Log pane (SPEC "Log pane", story 8)
@@ -503,7 +503,7 @@ clamped to the buffer; with no hunk it opens as `e` does elsewhere. The return k
 - [x] `cargo test` (headless nvim with the test UI), live run
 
 **Dependencies:** T26
-**Files likely touched:** `src/app.rs`, `src/switch.rs`, `src/nvim/mod.rs`, `src/nvim/gzy.lua`
+**Files likely touched:** `src/app.rs`, `src/switch.rs`, `src/nvim/mod.rs`, `src/nvim/gunt.lua`
 **Estimated scope:** S
 
 ## Phase 5e: File tree (SPEC "File tree", story 9, criterion 10)
@@ -713,20 +713,20 @@ whose file has an unstaged deletion (`d/p/q` under a deleted `d/p`), so staging 
 
 ### T36: Opt-in tracing and release profiling
 
-**Description:** Vet and add `tracing`, `tracing-subscriber` and `tracing-chrome`. With `GZY_TRACE` naming a
-directory, each run writes `gzy-<secs>-<pid>.json` there: a Chrome-format trace of spans around every git
+**Description:** Vet and add `tracing`, `tracing-subscriber` and `tracing-chrome`. With `GUNT_TRACE` naming a
+directory, each run writes `gunt-<secs>-<pid>.json` there: a Chrome-format trace of spans around every git
 command (by subcommand), each nvim Lua call, key handling, drawing, refresh and diff loads, and each stage of a
-switch to nvim and back. gzy prints the trace's path on exit. Unset, nothing is recorded. The release profile
+switch to nvim and back. gunt prints the trace's path on exit. Unset, nothing is recorded. The release profile
 keeps line tables so samply can name functions.
 
 **Acceptance criteria:**
 - [x] A trace records each git command as a `git` span with its subcommand, and the file is closed with `]`
-- [x] A `GZY_TRACE` that names a file fails to start, naming the directory
+- [x] A `GUNT_TRACE` that names a file fails to start, naming the directory
 - [x] Keys typed into the shell pane are not recorded, and nor is anything dependencies log (nvim RPC payloads)
 - [x] A live release run writes a trace with git, draw, key and nvim Lua spans, and prints its path
 
 **Verification:**
-- [x] `cargo test --lib trace`; full suite, clippy; live run under `GZY_TRACE`
+- [x] `cargo test --lib trace`; full suite, clippy; live run under `GUNT_TRACE`
 
 **Dependencies:** None
 **Files likely touched:** `Cargo.toml`, `src/trace.rs`, `src/main.rs`, `src/app.rs`, `src/switch.rs`,
@@ -741,7 +741,7 @@ untracked directories with one `ls-files`, and stop `space` re-reading the log. 
 deferred until a new trace shows it is needed.
 
 **Acceptance criteria:**
-- [x] The status gzy reads equals `git status -uall`'s, including ignored, nested, empty, odd-named and
+- [x] The status gunt reads equals `git status -uall`'s, including ignored, nested, empty, odd-named and
   nested-repo entries
 - [x] Any number of untracked directories is listed without exceeding the argument limit
 - [x] `space` runs `add`/`reset` and `status`, but not `log` or `rev-parse`
@@ -782,22 +782,22 @@ and Esc or Ctrl-C cancels. A set-up that ran after its switch was cancelled is n
 
 **Acceptance criteria:**
 - [x] nvim busy for longer than the request timeout still gets the attach, once it answers
-- [x] Esc while waiting returns to gzy, saying nvim is still busy (terminal glue in `switch.rs`; no unit test, as
+- [x] Esc while waiting returns to gunt, saying nvim is still busy (terminal glue in `switch.rs`; no unit test, as
   it needs a real terminal's events)
-- [x] Repeating set-up does not report gzy's own `<leader>gg` as the user's
+- [x] Repeating set-up does not report gunt's own `<leader>gg` as the user's
 
 **Verification:**
 - [x] `cargo test`, clippy; each test seen failing first
 
 **Dependencies:** T39
-**Files likely touched:** `src/nvim/mod.rs`, `src/nvim/gzy.lua`, `src/switch.rs`
+**Files likely touched:** `src/nvim/mod.rs`, `src/nvim/gunt.lua`, `src/switch.rs`
 **Estimated scope:** M
 
 ### T41: nvim stalls in the trace, with the autocmds that ran in them
 
-**Description:** The traces show nvim not answering but not why. With tracing on, gzy's nvim schedules a check
+**Description:** The traces show nvim not answering but not why. With tracing on, gunt's nvim schedules a check
 every 100ms and measures the gap between checks (a uv timer stops with the main loop, so lateness of one callback
-would miss a block); a gap 200ms or more over the interval is sent to gzy and recorded as an `nvim_stall` trace
+would miss a block); a gap 200ms or more over the interval is sent to gunt and recorded as an `nvim_stall` trace
 event naming the delay and the autocmd events (with their match) that fired since the last check. Off when not
 tracing.
 
@@ -809,7 +809,7 @@ tracing.
 - [x] `cargo test`, clippy; test seen failing first (the off test by mutation)
 
 **Dependencies:** T40
-**Files likely touched:** `src/nvim/mod.rs`, `src/nvim/gzy.lua`
+**Files likely touched:** `src/nvim/mod.rs`, `src/nvim/gunt.lua`
 **Estimated scope:** S
 
 ### T42: Diffs load in the background, dropping selections already left
@@ -852,9 +852,9 @@ would take native text selection away.
 
 ### T16: Latency harness and switch timing log
 
-**Description:** Vet and add `portable-pty` and `vt100` (dev). Harness runs gzy in a pty, answers terminal
+**Description:** Vet and add `portable-pty` and `vt100` (dev). Harness runs gunt in a pty, answers terminal
 queries (DA1, OSC 10/11, DECRQM), drives `e` and `<leader>gg`, timestamps the first frame per spec criterion
-2. `GZY_LOG=switch` writes diagnostic timings including `UIEnter` and LSP client ids.
+2. `GUNT_LOG=switch` writes diagnostic timings including `UIEnter` and LSP client ids.
 
 **Acceptance criteria:**
 - [ ] Harness numbers within 20ms of T1's real-terminal numbers for the same machine
@@ -891,7 +891,7 @@ record results and timings in `docs/release/v1.md`; README with install and keys
 
 **Acceptance criteria:**
 - [ ] Every success criterion marked met with evidence, or listed as unmet
-- [ ] README documents keys, nvim >= 0.11, the `<leader>gg` override, the `User GzyEdit` event for config that
+- [ ] README documents keys, nvim >= 0.11, the `<leader>gg` override, the `User GuntEdit` event for config that
   acts at `VimEnter`, and known limits
 
 **Verification:**

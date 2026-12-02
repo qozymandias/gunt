@@ -1,4 +1,4 @@
-//! Opt-in recording of gzy's code paths: with `GZY_TRACE` naming a directory, each run writes a Chrome-format trace
+//! Opt-in recording of gunt's code paths: with `GUNT_TRACE` naming a directory, each run writes a Chrome-format trace
 //! of its spans there, for ui.perfetto.dev or chrome://tracing.
 
 use std::{
@@ -16,7 +16,7 @@ use tracing_subscriber::{
     layer::SubscriberExt,
 };
 
-/// The layer that writes a trace: gzy's own spans only, as dependencies log whole nvim RPC messages.
+/// The layer that writes a trace: gunt's own spans only, as dependencies log whole nvim RPC messages.
 type TraceLayer = Filtered<ChromeLayer<Registry>, Targets, Registry>;
 
 /// A trace being written. Dropping it writes out what is buffered and ends the file.
@@ -30,15 +30,15 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// Starts recording into a new file in the directory `GZY_TRACE` names, creating the directory; `None` when it
+    /// Starts recording into a new file in the directory `GUNT_TRACE` names, creating the directory; `None` when it
     /// is unset or empty.
     pub fn from_env() -> rootcause::Result<Option<Self>> {
-        let Some(dir) = std::env::var_os("GZY_TRACE").filter(|dir| !dir.is_empty()) else {
+        let Some(dir) = std::env::var_os("GUNT_TRACE").filter(|dir| !dir.is_empty()) else {
             return Ok(None);
         };
         let dir = Path::new(&dir);
         let (trace, layer) = Self::create(dir).context(format!(
-            "GZY_TRACE: cannot write a trace to {}",
+            "GUNT_TRACE: cannot write a trace to {}",
             dir.display()
         ))?;
         // Not `try_init`, which would also route the `log` crate's records into the trace.
@@ -54,7 +54,7 @@ impl Trace {
         let started = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .context("reading the clock")?;
-        let mut name = OsString::from(format!("gzy-{}-{}", started.as_secs(), std::process::id()));
+        let mut name = OsString::from(format!("gunt-{}-{}", started.as_secs(), std::process::id()));
         name.push(".json");
         let path = dir.join(name);
         let file = File::create_new(&path)
@@ -66,7 +66,7 @@ impl Trace {
             .build();
         Ok((
             Self { path, guard },
-            layer.with_filter(Targets::new().with_target("gzy", LevelFilter::TRACE)),
+            layer.with_filter(Targets::new().with_target("gunt", LevelFilter::TRACE)),
         ))
     }
 
@@ -88,6 +88,7 @@ impl Trace {
 mod tests {
     use super::*;
     use crate::test_support::{TempDir, TempRepo};
+    use std::ffi::OsStr;
 
     #[test]
     fn a_trace_records_each_git_command_by_subcommand() {
@@ -109,18 +110,42 @@ mod tests {
     }
 
     #[test]
+    fn a_trace_records_how_much_each_git_command_printed() {
+        let repo = TempRepo::new();
+        let dir = TempDir::new();
+        let (trace, layer) = Trace::create(dir.path()).unwrap();
+
+        repo.write("a", "hello\n");
+        repo.commit_all();
+        let id = String::from_utf8(repo.git(["rev-parse", "HEAD:a"])).unwrap();
+        // cat-file --batch prints `<id> <type> <size>`, the contents and a newline.
+        let printed = format!("{} blob 6\nhello\n\n", id.trim_end()).len();
+
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            repo.repo().blob(OsStr::new("HEAD:a")).unwrap();
+        });
+        let path = trace.finish();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains(&format!(r#""bytes":"{printed}""#)),
+            "{written}"
+        );
+    }
+
+    #[test]
     fn a_trace_leaves_out_what_dependencies_record() {
         let dir = TempDir::new();
         let (trace, layer) = Trace::create(dir.path()).unwrap();
 
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-            tracing::info_span!("gzy_span").in_scope(|| {
+            tracing::info_span!("gunt_span").in_scope(|| {
                 tracing::debug!(target: "nvim_rs::neovim", "Get message secret");
             });
         });
 
         let written = std::fs::read_to_string(trace.finish()).unwrap();
-        assert!(written.contains("gzy_span"), "{written}");
+        assert!(written.contains("gunt_span"), "{written}");
         assert!(!written.contains("secret"), "{written}");
     }
 

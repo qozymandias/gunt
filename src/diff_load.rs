@@ -12,7 +12,7 @@ use rootcause::prelude::*;
 use tracing::{Dispatch, dispatcher};
 
 use crate::{
-    app::{Diff, Section},
+    app::{Diff, DirFile, Section},
     git::{
         Repo,
         diff::Side,
@@ -33,6 +33,13 @@ pub(crate) enum DiffJob {
         commit: String,
         entry: Entry,
     },
+    /// Each of an open commit's files under the directory at `path`, in tree order, against `base`.
+    CommitDir {
+        base: String,
+        commit: String,
+        path: PathBuf,
+        entries: Vec<Entry>,
+    },
 }
 
 impl DiffJob {
@@ -50,7 +57,11 @@ impl DiffJob {
                 let sections = Self::sections(repo, &path, &files);
                 Diff::Dir {
                     path,
-                    files: files.into_iter().zip(sections).collect(),
+                    files: files
+                        .into_iter()
+                        .map(DirFile::Worktree)
+                        .zip(sections)
+                        .collect(),
                 }
             }
             Self::Commit {
@@ -65,6 +76,46 @@ impl DiffJob {
                     repo.commit_diff(&base, &commit, &entry),
                 )],
             },
+            Self::CommitDir {
+                base,
+                commit,
+                path,
+                entries,
+            } => {
+                let diffs = OnceCell::new();
+                let section = |entry: &Entry| {
+                    let snapshots = Snapshots::commit(&base, &commit, entry);
+                    if let Change::Renamed { .. } = entry.change {
+                        return Section::new(
+                            None,
+                            snapshots,
+                            repo.commit_diff(&base, &commit, entry),
+                        );
+                    }
+                    let diffs = diffs.get_or_init(|| {
+                        repo.commit_diffs(&base, &commit, &path)
+                            .map_err(|report| report.format_current_context().to_string())
+                    });
+                    match diffs {
+                        Ok(diffs) => Section::new(None, snapshots, diffs.of(&entry.path)),
+                        Err(message) => Section {
+                            side: None,
+                            snapshots,
+                            diff: Err(message.clone()),
+                        },
+                    }
+                };
+                Diff::Dir {
+                    files: entries
+                        .into_iter()
+                        .map(|entry| {
+                            let sections = vec![section(&entry)];
+                            (DirFile::Commit(entry), sections)
+                        })
+                        .collect(),
+                    path,
+                }
+            }
         }
     }
 
@@ -194,7 +245,7 @@ impl DiffLoader {
             sections: vec![Section {
                 side: None,
                 snapshots: Snapshots::default(),
-                diff: Err("the diff reader stopped; restart gzy to read diffs".to_owned()),
+                diff: Err("the diff reader stopped; restart gunt to read diffs".to_owned()),
             }],
         }
     }

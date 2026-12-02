@@ -1,0 +1,21 @@
+---
+source: src/ui/mod.rs
+expression: "draw(&mut app, 72, 17).backend()"
+---
+"┌ Files (1) ─┐┌ Unstaged: f.txt ───────────────────────────────────────┐"
+"│> ?? f.txt  ││@@ -0,0 +1 @@                                           │"
+"│            ┏ Unsaved changes in nvim ━━━━━━━━━━━━━━━━━━━┓            │"
+"│            ┃ src/main.rs                                ┃            │"
+"│            ┃ [No Name]                                  ┃            │"
+"│            ┃ /elsewhere/notes.md                        ┃            │"
+"└────────────┃ E212: Can't open file for writing          ┃            │"
+"┌ Log ───────┃                                            ┃            │"
+"│  no commits┃ w write all  d discard and quit  r return  ┃            │"
+"│            ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛            │"
+"└────────────┘└────────────────────────────────────────────────────────┘"
+"┌ terminal ────────────────────────────────────────────────────────────┐"
+"│                                                                      │"
+"│                                                                      │"
+"│                                                                      │"
+"└──────────────────────────────────────────────────────────────────────┘"
+"j/k move  ^j/^k half page  enter hunks/fold  e edit  space stage  ` tree"

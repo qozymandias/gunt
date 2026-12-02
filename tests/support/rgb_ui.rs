@@ -1,4 +1,4 @@
-//! An RGB test UI that records what nvim draws, with each cell's attributes: the oracle for gzy's highlight
+//! An RGB test UI that records what nvim draws, with each cell's attributes: the oracle for gunt's highlight
 //! spans.
 
 use std::{
@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use gzy::nvim::{Rgb, Style};
+use gunt::nvim::{Rgb, Style};
 use nvim_rs::{
     Handler, Neovim, UiAttachOptions, Value, compat::tokio::Compat, create::tokio::new_path,
 };

@@ -27,7 +27,7 @@ pub struct TempDir {
 impl TempDir {
     pub fn new() -> Self {
         let name = format!(
-            "gzy-test-{}-{}",
+            "gunt-test-{}-{}",
             std::process::id(),
             NEXT_DIR.fetch_add(1, Ordering::Relaxed)
         );
@@ -65,7 +65,7 @@ impl TempRepo {
         // Written directly rather than with one `git config` each, which many tests' setup spent most time on.
         // A global core.fsmonitor would otherwise start a daemon for every scratch repo, and maintenance would
         // run after every commit.
-        let config = "[user]\n\tname = gzy test\n\temail = test@gzy.invalid\n[commit]\n\tgpgsign = false\n\
+        let config = "[user]\n\tname = gunt test\n\temail = test@gunt.invalid\n[commit]\n\tgpgsign = false\n\
                       [core]\n\tfsmonitor = false\n[maintenance]\n\tauto = false\n";
         std::fs::OpenOptions::new()
             .append(true)
@@ -183,7 +183,7 @@ impl TempRepo {
         let stream = (1..=count)
             .map(|n| {
                 format!(
-                    "commit {}\ncommitter gzy test <test@gzy.invalid> {COMMIT_DATE}\ndata <<END\nc{n}\nEND\n\n",
+                    "commit {}\ncommitter gunt test <test@gunt.invalid> {COMMIT_DATE}\ndata <<END\nc{n}\nEND\n\n",
                     branch.trim_end()
                 )
             })
