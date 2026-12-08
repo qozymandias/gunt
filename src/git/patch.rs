@@ -24,12 +24,8 @@ impl FromIterator<(usize, usize)> for Selection {
 }
 
 impl Repo {
-    /// Moves `selection`'s lines of `diff`, `file`'s diff on `side`, to the other side: stages them from the
-    /// unstaged diff, unstages them from the staged one. Only the index changes. The resulting content is set
-    /// out by STAGE-SUBSET in specs/gunt_laws.md. Fails without touching the index for a file that can only be
-    /// moved whole (a submodule, rename, copy, type change, binary file, or one without changed lines), and for
-    /// a selection that names no changed line or a line `diff` does not have.
-    #[tracing::instrument(skip_all)]
+    /// Moves `selection`'s lines of `diff`, `file`'s diff on `side`, to the other side, as `File::line_patch` and
+    /// `apply_patch` do in turn.
     pub fn apply_lines(
         &self,
         file: &File,
@@ -37,15 +33,64 @@ impl Repo {
         diff: &FileDiff,
         selection: &Selection,
     ) -> rootcause::Result<()> {
-        file.refuse_line_staging(side, diff)?;
-        let patch = diff.line_patch(&file.path, side, selection)?;
+        self.apply_patch(&file.line_patch(side, diff, selection)?)
+    }
+
+    /// Applies `patch` to the index alone.
+    #[tracing::instrument(skip_all)]
+    pub fn apply_patch(&self, patch: &LinePatch) -> rootcause::Result<()> {
         let mut command = self.git();
         command.args(["apply", "--cached", "--whitespace=nowarn"]);
-        if side == Side::Staged {
+        if patch.side == Side::Staged {
             command.arg("--reverse");
         }
-        command.arg("-").feed(&patch, &[0])?;
+        command.arg("-").feed(&patch.bytes, &[0])?;
         Ok(())
+    }
+}
+
+/// A patch that moves lines of a file's diff on `side` to the other side, built without running git.
+#[derive(Debug, Clone)]
+pub struct LinePatch {
+    side: Side,
+    bytes: Vec<u8>,
+}
+
+impl File {
+    /// The patch that moves `selection`'s lines of `diff`, this file's diff on `side`, to the other side: stages
+    /// them from the unstaged diff, unstages them from the staged one. The resulting content is set out by
+    /// STAGE-SUBSET in specs/gunt_laws.md. Fails for a file that can only be moved whole (a submodule, rename,
+    /// copy, type change, binary file, or one without changed lines), and for a selection that names no changed
+    /// line or a line `diff` does not have.
+    pub fn line_patch(
+        &self,
+        side: Side,
+        diff: &FileDiff,
+        selection: &Selection,
+    ) -> rootcause::Result<LinePatch> {
+        self.refuse_line_staging(side, diff)?;
+        Ok(LinePatch {
+            side,
+            bytes: diff.line_patch(&self.path, side, selection)?,
+        })
+    }
+
+    /// Fails when `side` of this file, whose diff there is `diff`, can only be moved whole.
+    fn refuse_line_staging(&self, side: Side, diff: &FileDiff) -> rootcause::Result<()> {
+        let change = self.side(side).map(|entry| &entry.change);
+        let reason = match (change, &diff.content) {
+            _ if self.is_submodule() => Some("is a submodule"),
+            (Some(Change::Renamed { .. }), _) => Some("is renamed"),
+            (Some(Change::Copied { .. }), _) => Some("is copied"),
+            (Some(Change::TypeChanged), _) => Some("changed type"),
+            (_, Content::Binary) => Some("is binary"),
+            (_, Content::Text(hunks)) if hunks.is_empty() => Some("has no changed lines"),
+            _ => None,
+        };
+        match reason {
+            Some(reason) => bail!("{} {reason}; {} it whole", self.path.display(), side.verb()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -75,26 +120,6 @@ impl LineKind {
             Self::Context => (true, true),
             Self::Removed => (true, false),
             Self::Added => (false, true),
-        }
-    }
-}
-
-impl File {
-    /// Fails when `side` of this file, whose diff there is `diff`, can only be moved whole.
-    fn refuse_line_staging(&self, side: Side, diff: &FileDiff) -> rootcause::Result<()> {
-        let change = self.side(side).map(|entry| &entry.change);
-        let reason = match (change, &diff.content) {
-            _ if self.is_submodule() => Some("is a submodule"),
-            (Some(Change::Renamed { .. }), _) => Some("is renamed"),
-            (Some(Change::Copied { .. }), _) => Some("is copied"),
-            (Some(Change::TypeChanged), _) => Some("changed type"),
-            (_, Content::Binary) => Some("is binary"),
-            (_, Content::Text(hunks)) if hunks.is_empty() => Some("has no changed lines"),
-            _ => None,
-        };
-        match reason {
-            Some(reason) => bail!("{} {reason}; {} it whole", self.path.display(), side.verb()),
-            None => Ok(()),
         }
     }
 }

@@ -900,3 +900,29 @@ record results and timings in `docs/release/v1.md`; README with install and keys
 **Dependencies:** T16, T17
 **Files likely touched:** `docs/release/v1.md`, `README.md`
 **Estimated scope:** S
+
+## Backlog
+
+### T44: jj backend (parked)
+
+**Description:** One gunt with a VCS trait; jj is picked when `.jj` exists, and the git layer (`src/git/`, ~6.4k
+lines, used directly by 11 modules) moves behind the trait. jj has no index: the working copy is `@`, so
+staging becomes moving hunks from `@` to `@-`. Commit cannot be `jj commit`, which acts on `@` (the unstaged
+remainder); it must describe the staged change and open an empty one for the next staging, leaving `@` alone.
+Push maps to `jj git push` by bookmark, and the log shows change ids.
+
+**Spike first (risk):** against jj 0.46, prove a non-interactive hunk move with gunt as the diff editor:
+`jj squash --from @ --into @- --tool <helper>`, where the helper writes the chosen hunks into `$right`
+(`merge-tools.<name>.edit-args`, https://docs.jj-vcs.dev/latest/config/#editing-diffs). Also check that
+`jj diff --git` parses with the existing diff parser, a `jj log -T` template for change id, commit id,
+bookmarks and description, `jj git push -b`/`--change`, the commands for that commit flow (UNVERIFIED), and
+detection order in a colocated repo.
+
+**Acceptance criteria:**
+- [ ] Spike findings recorded in `docs/spikes/jj.md`, each verified live or marked UNVERIFIED
+- [ ] SPEC section for the trait and jj semantics
+- [ ] Files list, staging, diff, log, commit and push work in a jj repo
+
+**Dependencies:** none
+**Files likely touched:** `src/git/`, `src/app.rs`, `SPEC.md`, `docs/spikes/jj.md`
+**Estimated scope:** L

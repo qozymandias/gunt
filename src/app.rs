@@ -26,13 +26,13 @@ use crate::{
         commit::CommitOutcome,
         diff::{DiffLine, FileDiff, Hunk, LineKind, Side},
         log::{Changes, Commit, History},
-        patch::Selection,
+        patch::{LinePatch, Selection},
         push::{Force, PushOutcome},
         status::{Entry, File, Status},
     },
     nvim::{Edit, LspClient, Server},
     paint::{Paint, PaintLoader, Snapshots},
-    refresh_load::{LogJob, LogRefresh, RefreshJob, RefreshLoader, Refreshed},
+    refresh_load::{LogJob, LogRefresh, RefreshJob, RefreshLoader, Refreshed, StageJob},
     switch::Landing,
     terminal::Shell,
     tree::{Key, Node, Row, View},
@@ -131,6 +131,13 @@ impl Push {
     pub(crate) fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
+}
+
+/// The branch a push is of.
+enum PushTarget {
+    /// The one `HEAD` is on when the push runs.
+    Current,
+    Branch(String),
 }
 
 pub(crate) struct Refusal {
@@ -688,11 +695,8 @@ impl App {
             (_, KeyCode::Char('q')) if self.push.is_pending() => {
                 self.message = Some(PUSH_RUNNING.to_owned());
             }
-            (_, KeyCode::Char('q')) => return Flow::TryQuit(None),
-            (_, KeyCode::Char('P')) => match self.repo.branch_to_push() {
-                Ok(branch) => self.start_push(branch, Force::No),
-                Err(report) => self.message = Some(report.format_current_context().to_string()),
-            },
+            (_, KeyCode::Char('q')) => return self.ask_quit(),
+            (_, KeyCode::Char('P')) => self.start_push(PushTarget::Current, Force::No),
             (_, KeyCode::Char('e')) => return self.edit(),
             (_, KeyCode::Tab) => self.cycle_pane(Cycle::Next),
             (_, KeyCode::BackTab) => self.cycle_pane(Cycle::Previous),
@@ -936,6 +940,8 @@ impl App {
     #[tracing::instrument(skip_all)]
     fn start_commit(&mut self) {
         self.commit_prompt.open = false;
+        // A stage asked for before is still to change the index this commits.
+        self.settle_refresh();
         let repo = self.repo.clone();
         let message = self.commit_prompt.draft.clone();
         match Self::spawn_worker("commit", move || repo.commit(&message)) {
@@ -1012,15 +1018,19 @@ impl App {
         self.push.asking_force = None;
     }
 
-    /// Pushes `branch` on a thread of its own, as the network and hooks can take a while.
+    /// Pushes `target` on a thread of its own, as reading the branch, the network and hooks can take a while.
     #[tracing::instrument(skip_all)]
-    fn start_push(&mut self, branch: String, force: Force) {
+    fn start_push(&mut self, target: PushTarget, force: Force) {
         if self.push.is_pending() {
             self.message = Some("a push is already running".to_owned());
             return;
         }
         let repo = self.repo.clone();
         match Self::spawn_worker("push", move || {
+            let branch = match target {
+                PushTarget::Current => repo.branch_to_push()?,
+                PushTarget::Branch(branch) => branch,
+            };
             repo.push(&branch, force).map(|outcome| (branch, outcome))
         }) {
             Ok(outcome) => self.push.pending = Some(outcome),
@@ -1040,7 +1050,7 @@ impl App {
                 self.refusal = None;
                 self.diff_scroll = 0;
                 if let (Some(branch), (KeyCode::Char('y'), false)) = (branch, (code, ctrl)) {
-                    self.start_push(branch, Force::WithLease);
+                    self.start_push(PushTarget::Branch(branch), Force::WithLease);
                 }
             }
         }
@@ -1480,8 +1490,9 @@ impl App {
             .find(|(start, section)| (*start..start + section.hunks().len()).contains(&hunk))
     }
 
-    /// `space` in the diff pane: moves the line selection, else the selected hunk, to the other side, then
-    /// refreshes with the same hunk index selected. A failure shows in the status line and changes nothing.
+    /// `space` in the diff pane: moves the line selection, else the selected hunk, to the other side on the refresh
+    /// worker, which then refreshes with the same hunk index selected. A failure shows in the status line and
+    /// changes nothing.
     #[tracing::instrument(skip_all)]
     fn stage_selection(&mut self) {
         let (Pane::Diff(before), hunk) = (self.pane, self.hunk) else {
@@ -1501,17 +1512,17 @@ impl App {
             self.message = Some("the diff changed; select again".to_owned());
             return;
         }
-        match self.apply_selection(select) {
-            Ok(()) => {
+        match self.selection_patch(select) {
+            Ok(patch) => {
                 self.pane = Pane::Diff(Select::Hunks);
-                self.refresh_status(IndexWrite::Skip);
+                self.refresh_load.stage(StageJob::Lines(patch));
             }
             Err(report) => self.message = Some(report.format_current_context().to_string()),
         }
     }
 
-    /// Moves the changed lines `select` covers to the other side of the selected file.
-    fn apply_selection(&self, select: Select) -> rootcause::Result<()> {
+    /// The patch that moves the changed lines `select` covers to the other side of the selected file.
+    fn selection_patch(&self, select: Select) -> rootcause::Result<LinePatch> {
         let Some((start, section)) = self.section_of(self.hunk) else {
             bail!("no hunk is selected");
         };
@@ -1527,7 +1538,7 @@ impl App {
             .filter(|(at, line)| line.kind != LineKind::Context && range.contains(at))
             .map(|((hunk, line), _)| (hunk - start, line))
             .collect::<Selection>();
-        self.repo.apply_lines(file, side, diff, &selection)
+        file.line_patch(side, diff, &selection)
     }
 
     fn scroll_diff(&mut self, scroll: Scroll) {
@@ -1549,9 +1560,10 @@ impl App {
         }
     }
 
-    /// Stages the selected file in full when it has an unstaged change, else unstages it, then refreshes. On a
-    /// directory, the same for every file under it at once: all are staged when any has an unstaged change. A
-    /// failure is shown in the status line and leaves the list as it was.
+    /// Stages the selected file in full when it has an unstaged change, else unstages it, on the refresh worker,
+    /// which then refreshes. On a directory, the same for every file under it at once: all are staged when any has
+    /// an unstaged change. A failure is shown in the status line once the worker has run it, and leaves the list as
+    /// it was.
     #[tracing::instrument(skip_all)]
     fn toggle_stage(&mut self) {
         // Whether to stage or unstage is read off the status, which a pending refresh may change.
@@ -1559,26 +1571,25 @@ impl App {
         let Some(row) = self.selected_row() else {
             return;
         };
-        let result = match row.node {
+        let job = match row.node {
             Node::File(_) => match self.selected() {
-                Some(file) if file.unstaged.is_some() => self.repo.stage_file(file),
-                Some(file) => self.repo.unstage_file(file),
+                Some(file) if file.unstaged.is_some() => StageJob::Stage(vec![file.clone()]),
+                Some(file) => StageJob::Unstage(vec![file.clone()]),
                 None => return,
             },
             Node::Dir { path, .. } => {
                 let files = FileList::files_under(&self.status.files, &path);
-                match files.iter().any(|file| file.unstaged.is_some()) {
-                    true => self.repo.stage_files(&files),
-                    false => self.repo.unstage_files(&files),
+                let any_unstaged = files.iter().any(|file| file.unstaged.is_some());
+                let files = files.into_iter().cloned().collect();
+                match any_unstaged {
+                    true => StageJob::Stage(files),
+                    false => StageJob::Unstage(files),
                 }
             }
         };
-        match result {
-            // Note: staging cannot move HEAD, so the log is left alone; a commit made elsewhere shows on the next
-            // refresh.
-            Ok(()) => self.refresh_status(IndexWrite::Skip),
-            Err(report) => self.message = Some(report.format_current_context().to_string()),
-        }
+        // Note: staging cannot move HEAD, so the log is left alone; a commit made elsewhere shows on the next
+        // refresh.
+        self.refresh_load.stage(job);
     }
 
     /// Asks for status and the log to be re-read on the refresh worker; each list stays as it is until they are.
@@ -1589,11 +1600,6 @@ impl App {
             log: Some(log),
             index: IndexWrite::Save,
         });
-    }
-
-    /// Asks for status alone to be re-read on the refresh worker.
-    fn refresh_status(&mut self, index: IndexWrite) {
-        self.refresh_load.load(RefreshJob { log: None, index });
     }
 
     /// The log as read, for a refresh to re-read.
@@ -1626,6 +1632,19 @@ impl App {
         }
     }
 
+    /// Quits once staging asked for has changed the index; where it failed, stays to say why.
+    fn ask_quit(&mut self) -> Flow {
+        let Some(refreshed) = self.refresh_load.settle_staging() else {
+            return Flow::TryQuit(None);
+        };
+        let failed = !refreshed.failures.is_empty();
+        self.show_refresh(refreshed);
+        match failed {
+            true => Flow::Continue,
+            false => Flow::TryQuit(None),
+        }
+    }
+
     /// Shows a refresh, keeping each list on the same file or commit where it still exists. On a status failure
     /// the last status stays on screen and the status line says why.
     #[tracing::instrument(skip_all)]
@@ -1642,6 +1661,9 @@ impl App {
                 self.load_diff();
             }
             Err(message) => self.message = Some(message),
+        }
+        if !refreshed.failures.is_empty() {
+            self.message = Some(refreshed.failures.join("; "));
         }
         self.land_file();
     }
@@ -1795,8 +1817,7 @@ mod tests {
             diff::LineKind,
             log::{PAGE, RefKind},
         },
-        test_support::{Remote, TempDir, TempRepo},
-        trace::Trace,
+        test_support::{Remote, TempRepo, traced},
     };
 
     /// Presses `code`, then shows any diff it asked for, as the event loop does within a frame, and the outcome of
@@ -2404,17 +2425,6 @@ mod tests {
     }
 
     const ESC: KeyEvent = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-
-    /// What `run` records in a trace, as the trace file's text.
-    fn traced(run: impl FnOnce()) -> String {
-        let dir = TempDir::new();
-        let (trace, layer) = Trace::create(dir.path()).unwrap();
-        tracing::subscriber::with_default(
-            tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer),
-            run,
-        );
-        std::fs::read_to_string(trace.finish()).unwrap()
-    }
 
     #[test]
     fn a_trace_records_gunt_keys_but_not_keys_typed_into_the_shell() {
@@ -3147,6 +3157,45 @@ mod tests {
     }
 
     #[test]
+    fn space_stages_a_file_off_the_thread_handling_keys() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "a\n");
+        let mut app = repo.app();
+
+        let written = traced(|| {
+            app.handle(KeyEvent::from(KeyCode::Char(' ')));
+            app.settle_refresh();
+        });
+
+        let keys = threads_of(&written, r#""name":"handle_at""#);
+        let adds = threads_of(&written, r#""subcommand":"add""#);
+        assert!(!keys.is_empty() && !adds.is_empty(), "{written}");
+        assert!(keys.is_disjoint(&adds), "{written}");
+        assert!(app.status.files[0].staged.is_some());
+    }
+
+    #[test]
+    fn space_on_a_hunk_stages_it_off_the_thread_handling_keys() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "a\n");
+        repo.commit_all();
+        repo.write("a.txt", "b\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+
+        let written = traced(|| {
+            app.handle(KeyEvent::from(KeyCode::Char(' ')));
+            app.settle_refresh();
+        });
+
+        let keys = threads_of(&written, r#""name":"handle_at""#);
+        let applies = threads_of(&written, r#""subcommand":"apply""#);
+        assert!(!keys.is_empty() && !applies.is_empty(), "{written}");
+        assert!(keys.is_disjoint(&applies), "{written}");
+        assert_eq!(app.status.files[0].unstaged, None);
+    }
+
+    #[test]
     fn moving_stops_at_either_end() {
         let repo = TempRepo::new();
         repo.write("a", "1\n");
@@ -3467,6 +3516,68 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_includes_a_stage_asked_for_before_it() {
+        let repo = TempRepo::new();
+        repo.write(".gitattributes", "b.txt filter=slow\n");
+        repo.commit_all();
+        repo.write("b.txt", "b\n");
+        // Slows `git add`, so the commit would otherwise overtake it.
+        repo.git(["config", "filter.slow.clean", "sleep 0.5; cat"]);
+        let mut app = repo.app();
+
+        [
+            KeyCode::Char(' '),
+            KeyCode::Char('c'),
+            KeyCode::Char('x'),
+            KeyCode::Enter,
+        ]
+        .into_iter()
+        .for_each(|code| _ = app.handle(KeyEvent::from(code)));
+        app.settle_commit();
+        app.settle_refresh();
+
+        assert_eq!(
+            repo.git(["show", "--name-only", "--format=", "HEAD"]),
+            b"b.txt\n"
+        );
+    }
+
+    #[test]
+    fn q_quits_once_a_stage_asked_for_before_it_is_done() {
+        let repo = TempRepo::new();
+        repo.write(".gitattributes", "b.txt filter=slow\n");
+        repo.commit_all();
+        repo.write("b.txt", "b\n");
+        // Slows `git add`, so quitting would otherwise overtake it.
+        repo.git(["config", "filter.slow.clean", "sleep 0.5; cat"]);
+        let mut app = repo.app();
+
+        _ = app.handle(KeyEvent::from(KeyCode::Char(' ')));
+        let flow = app.handle(KeyEvent::from(KeyCode::Char('q')));
+
+        assert_eq!(flow, Flow::TryQuit(None));
+        assert_eq!(repo.git(["diff", "--cached", "--name-only"]), b"b.txt\n");
+    }
+
+    #[test]
+    fn q_after_a_stage_that_fails_stays_to_say_why() {
+        let repo = TempRepo::new();
+        repo.write(".gitattributes", "b.txt filter=broken\n");
+        repo.commit_all();
+        repo.write("b.txt", "b\n");
+        repo.git(["config", "filter.broken.clean", "exit 1"]);
+        repo.git(["config", "filter.broken.required", "true"]);
+        let mut app = repo.app();
+
+        _ = app.handle(KeyEvent::from(KeyCode::Char(' ')));
+        let flow = app.handle(KeyEvent::from(KeyCode::Char('q')));
+
+        assert_eq!(flow, Flow::Continue);
+        let message = app.message.unwrap_or_default();
+        assert!(message.contains("git add failed"), "{message}");
+    }
+
+    #[test]
     fn c_then_a_message_then_enter_commits_the_staged_changes_and_refreshes_both_lists() {
         let repo = TempRepo::new();
         repo.write("staged.txt", "1\n");
@@ -3721,6 +3832,25 @@ mod tests {
 
         let message = app.message.clone().unwrap_or_default();
         assert!(message.contains("detached"), "{message}");
+    }
+
+    #[test]
+    fn capital_p_reads_the_branch_to_push_off_the_thread_handling_keys() {
+        let repo = TempRepo::new();
+        let origin = Remote::new(&repo);
+        origin.add_to(&repo, "origin");
+        repo.commit_all();
+        let mut app = repo.app();
+
+        let written = traced(|| {
+            app.handle(KeyEvent::from(KeyCode::Char('P')));
+            app.settle_push();
+        });
+
+        let keys = threads_of(&written, r#""name":"handle_at""#);
+        let reads = threads_of(&written, r#""subcommand":"symbolic-ref""#);
+        assert!(!keys.is_empty() && !reads.is_empty(), "{written}");
+        assert!(keys.is_disjoint(&reads), "{written}");
     }
 
     #[test]

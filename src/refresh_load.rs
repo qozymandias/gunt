@@ -1,6 +1,7 @@
 //! Re-reads status and the log on a worker thread, so a slow git never holds up keys.
 
 use std::{
+    iter,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
     time::Instant,
@@ -13,10 +14,19 @@ use crate::{
     git::{
         IndexWrite, Repo,
         log::{History, Refs},
-        status::Status,
+        patch::LinePatch,
+        status::{File, Status},
     },
     switch::QUIET_WAIT,
 };
+
+/// A change to the index, run on the worker in the order asked for, ahead of the refresh that shows it.
+#[derive(Debug)]
+pub(crate) enum StageJob {
+    Stage(Vec<File>),
+    Unstage(Vec<File>),
+    Lines(LinePatch),
+}
 
 /// A refresh to make, as owned data so it can cross to the worker.
 #[derive(Debug, Clone)]
@@ -40,6 +50,8 @@ pub(crate) struct LogJob {
 pub(crate) struct Refreshed {
     pub(crate) log: LogRefresh,
     pub(crate) status: Result<Status, String>,
+    /// Why each index change that failed since the last refresh received did so, in the order asked for.
+    pub(crate) failures: Vec<String>,
 }
 
 pub(crate) enum LogRefresh {
@@ -63,6 +75,7 @@ impl RefreshJob {
             status: repo
                 .status_with(self.index)
                 .map_err(|report| report.format_current_context().to_string()),
+            failures: Vec::new(),
         }
     }
 
@@ -116,8 +129,20 @@ impl LogJob {
     }
 }
 
+impl StageJob {
+    #[tracing::instrument(name = "stage", skip_all)]
+    fn run(&self, repo: &Repo) -> rootcause::Result<()> {
+        match self {
+            Self::Stage(files) => repo.stage_files(&files.iter().collect::<Vec<_>>()),
+            Self::Unstage(files) => repo.unstage_files(&files.iter().collect::<Vec<_>>()),
+            Self::Lines(patch) => repo.apply_patch(patch),
+        }
+    }
+}
+
 /// A job for the worker, where to send what it read, and the trace to record its reads in.
 struct Request {
+    stage: Option<StageJob>,
     job: RefreshJob,
     reply: Sender<Refreshed>,
     trace: Dispatch,
@@ -129,6 +154,8 @@ struct Pending {
     refreshed: Receiver<Refreshed>,
     /// When the first of the refreshes this one superseded was asked for.
     since: Instant,
+    /// Whether it was asked for with index changes, which run before it.
+    staging: bool,
     /// Whether it has run long enough to say so on screen.
     noticed: bool,
 }
@@ -137,43 +164,85 @@ struct Pending {
 pub(crate) struct RefreshLoader {
     jobs: Sender<Request>,
     pending: Option<Pending>,
+    /// Index changes that failed, which the worker sends before the reply to the refresh that follows them.
+    failures: Receiver<String>,
 }
 
 impl RefreshLoader {
     /// Starts the worker, which reads with its own `repo` until the loader is dropped.
     pub(crate) fn spawn(repo: Repo) -> rootcause::Result<Self> {
         let (jobs, requests) = mpsc::channel();
+        let (failed, failures) = mpsc::channel();
         thread::Builder::new()
             .name("refresh".to_owned())
-            .spawn(move || Self::work(&repo, &requests))
+            .spawn(move || Self::work(&repo, &requests, &failed))
             .context("spawning the refresh reader")?;
         Ok(Self {
             jobs,
             pending: None,
+            failures,
         })
     }
 
-    /// Reads each request, skipping any superseded by a later one already queued.
-    fn work(repo: &Repo, requests: &Receiver<Request>) {
+    /// Runs every queued index change in order, then reads the latest request's refresh, skipping any it
+    /// supersedes. Index changes share this thread so they never race a refresh for `index.lock`.
+    fn work(repo: &Repo, requests: &Receiver<Request>, failed: &Sender<String>) {
         requests.iter().for_each(|first| {
-            let request = requests.try_iter().last().unwrap_or(first);
-            dispatcher::with_default(&request.trace, || {
-                // Note: the send fails only once the job is superseded, when nothing waits for what it read.
-                let _ = request.reply.send(request.job.run(repo));
+            let batch = iter::once(first)
+                .chain(requests.try_iter())
+                .collect::<Vec<_>>();
+            batch.iter().for_each(|request| {
+                let Some(stage) = &request.stage else {
+                    return;
+                };
+                dispatcher::with_default(&request.trace, || {
+                    if let Err(report) = stage.run(repo) {
+                        // Note: the send fails only once the loader is dropped, when nothing shows failures.
+                        let _ = failed.send(report.format_current_context().to_string());
+                    }
+                });
             });
+            if let Some(request) = batch.into_iter().last() {
+                dispatcher::with_default(&request.trace, || {
+                    // Note: the send fails only once the job is superseded, when nothing waits for what it read.
+                    let _ = request.reply.send(request.job.run(repo));
+                });
+            }
         });
     }
 
     /// Asks for `job` in place of any refresh still pending, along with whatever that one asked for.
     pub(crate) fn load(&mut self, job: RefreshJob) {
-        let (job, since, noticed) = match self.pending.take() {
-            Some(pending) => (job.absorb(pending.job), pending.since, pending.noticed),
-            None => (job, Instant::now(), false),
+        self.send(None, job);
+    }
+
+    /// Asks for `stage` to change the index, then for status to be re-read, as `load` asks.
+    pub(crate) fn stage(&mut self, stage: StageJob) {
+        self.send(
+            Some(stage),
+            RefreshJob {
+                log: None,
+                index: IndexWrite::Skip,
+            },
+        );
+    }
+
+    fn send(&mut self, stage: Option<StageJob>, job: RefreshJob) {
+        let staging = stage.is_some();
+        let (job, since, staging, noticed) = match self.pending.take() {
+            Some(pending) => (
+                job.absorb(pending.job),
+                pending.since,
+                staging || pending.staging,
+                pending.noticed,
+            ),
+            None => (job, Instant::now(), staging, false),
         };
         let (reply, refreshed) = mpsc::channel();
         let trace = dispatcher::get_default(Dispatch::clone);
         // Note: the send fails only once the worker has stopped, dropping `reply`, which the receive then reports.
         let _ = self.jobs.send(Request {
+            stage,
             job: job.clone(),
             reply,
             trace,
@@ -182,6 +251,7 @@ impl RefreshLoader {
             job,
             refreshed,
             since,
+            staging,
             noticed,
         });
     }
@@ -211,13 +281,29 @@ impl RefreshLoader {
             received => received.unwrap_or_else(|_| Self::stopped()),
         };
         self.pending = None;
-        Some(refreshed)
+        Some(self.with_failures(refreshed))
     }
 
     /// The pending refresh, waiting for it to be read.
     pub(crate) fn settle(&mut self) -> Option<Refreshed> {
         let refreshed = self.pending.take()?.refreshed.recv();
-        Some(refreshed.unwrap_or_else(|_| Self::stopped()))
+        Some(self.with_failures(refreshed.unwrap_or_else(|_| Self::stopped())))
+    }
+
+    /// `settle`, only when index changes are still to run; a plain read is left pending.
+    pub(crate) fn settle_staging(&mut self) -> Option<Refreshed> {
+        match self.pending.as_ref()?.staging {
+            true => self.settle(),
+            false => None,
+        }
+    }
+
+    /// `refreshed`, with the index changes that failed before it was read.
+    fn with_failures(&self, refreshed: Refreshed) -> Refreshed {
+        Refreshed {
+            failures: self.failures.try_iter().collect(),
+            ..refreshed
+        }
     }
 
     /// Read in place of a refresh once the worker has stopped, which only a panic in it does.
@@ -225,6 +311,7 @@ impl RefreshLoader {
         Refreshed {
             log: LogRefresh::Unchanged,
             status: Err("the refresh reader stopped; restart gunt to refresh".to_owned()),
+            failures: Vec::new(),
         }
     }
 }

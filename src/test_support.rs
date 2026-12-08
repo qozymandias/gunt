@@ -14,6 +14,7 @@ use crate::{
     app::App,
     git::Repo,
     nvim::{Config, Server},
+    trace::Trace,
 };
 use portable_pty::CommandBuilder;
 
@@ -48,6 +49,17 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// What `run` records in a trace, as the trace file's text.
+pub fn traced(run: impl FnOnce()) -> String {
+    let dir = TempDir::new();
+    let (trace, layer) = Trace::create(dir.path()).unwrap();
+    tracing::subscriber::with_default(
+        tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer),
+        run,
+    );
+    std::fs::read_to_string(trace.finish()).unwrap()
 }
 
 /// A git repository whose setup commands ignore the user's global and system config. Commands run through

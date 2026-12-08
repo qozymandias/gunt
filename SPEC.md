@@ -114,7 +114,8 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   so re-selecting an unchanged file asks nvim only for lines not asked for before, and the same contents under
   another filetype are highlighted afresh. The cache and colours are dropped on every return from nvim, where
   the colourscheme or parsers may have changed. A failure leaves the diff plain and says why in the status
-  line. A highlight request in flight delays an `e` until nvim answers it.
+  line. A highlight request in flight delays an `e` until nvim answers it. Every snapshot held in git (`HEAD`'s
+  or the index's) that a diff shows is read in one `git cat-file --batch`, a directory's included.
 - Hunk headers show the hunk's enclosing scopes after the `@@ ... @@`: the first line of each definition
   around its first changed line (removed lines in the old snapshot, the rest in the new) that starts above it,
   outermost first, trimmed of an opening `{` and joined by ` > `, e.g. `@@ -5,7 +5,7 @@ impl A > fn outer()`;
@@ -352,7 +353,8 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 
 **Push (`P`)**
 - `P` in any pane, outside the terminal's input mode, runs `git push --porcelain` for the current branch on a
-  thread of its own, stdin closed and stdout and stderr in one pipe, as commit does. The status line says
+  thread of its own, stdin closed and stdout and stderr in one pipe, as commit does. The branch and its remote
+  are read on that thread too, so `P` never waits on git. The status line says
   `pushing...` meanwhile; `P` again says `a push is already running`, and `q` says `a push is running - quit
   once it finishes` and stays. Traced as a `git` span, subcommand `push`, with an `outcome` of `pushed`,
   `rejected` or `refused`.
@@ -454,7 +456,11 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   one: the log is read if any asked for it, and the index's stat data is saved if any asked to save it.
   After 250ms the status line says `refreshing...` (below a message and `committing...`). `space`, in the
   Files list or the diff, waits for a pending refresh first, so it decides on the status git now reports.
-  Traced as `refresh` and `refresh_log` spans on the worker's thread.
+  The staging it decides on then runs on the same worker, in the order asked for and never merged away, before
+  the status read that follows it, so keys never wait on git there either; a failure is shown in the status
+  line when that read lands. A commit waits for staging still queued, so it commits what was staged before it,
+  and so does `q`, which stays to show a failure instead of quitting.
+  Traced as `refresh` and `refresh_log` spans on the worker's thread, and each staging as a `stage` span.
 - Directory diff: the diff pane, titled `<dir>/ (<n> files)` (`1 file` for one), shows each file under the directory
   (collapsed ones too) in tree order: a header row with its two-character code and full path, then its diff
   exactly as selecting that file shows it (both sections for a file changed on both), or its error. It is
@@ -780,6 +786,10 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
   chosen by the user. Force is offered only for `non-fast-forward`, never for `fetch first`.
 - 2026-12-08, terminal hidden by default: `t` shows it with the keys in the shell and hides it again; Tab skips
   it while hidden. Chosen by the user.
+- 2026-12-08, staging and push off the main thread, one blob read per diff: a trace showed git spawns of
+  230-300ms under load, paid on the key thread by `space` (`git add`, `git apply`) and `P` (`symbolic-ref`),
+  and once per blob by highlighting. Untracked files' diffs stay one `git diff --no-index` each: git diffs one
+  pair of paths per `--no-index` call, and diffing in gunt would lose git's binary detection and attributes.
 
 ## Open Questions
 

@@ -70,37 +70,33 @@ impl Repo {
         &self.root
     }
 
-    /// The blob `spec` names, such as `HEAD:path` or `:0:path`; `None` when it names nothing, or something other
-    /// than a blob, such as a submodule's commit.
+    /// The blobs `specs` name, such as `HEAD:path` or `:0:path`, in order, read with one `git cat-file`; `None` for
+    /// one that names nothing, or something other than a blob, such as a submodule's commit.
     #[tracing::instrument(skip_all)]
-    pub fn blob(&self, spec: &OsStr) -> rootcause::Result<Option<Vec<u8>>> {
+    pub fn blobs(&self, specs: &[&OsStr]) -> rootcause::Result<Vec<Option<Vec<u8>>>> {
         // `--batch` reads one name per line, so a path with a newline in it cannot be asked for.
-        if spec.as_bytes().contains(&b'\n') {
-            return Ok(None);
-        }
-        let input = [spec.as_bytes(), b"\n"].concat();
-        // Note: one line fits the pipe's buffer, so feeding it whole cannot block on cat-file's output.
-        let output = self
-            .git()
-            .args(["cat-file", "--batch"])
-            .feed(&input, &[0])?;
-        let header_end = output.iter().position(|byte| *byte == b'\n');
-        let header = &output[..header_end.unwrap_or(output.len())];
-        // `<id> <type> <size>`, or `<spec> missing`, where the spec may hold spaces.
-        let fields = header.split(|byte| *byte == b' ').collect::<Vec<_>>();
-        let size = fields
-            .get(2)
-            .filter(|_| fields.len() == 3)
-            .and_then(|size| std::str::from_utf8(size).ok()?.parse::<usize>().ok());
-        match (fields.get(1), size, header_end) {
-            (Some(&b"blob"), Some(size), Some(end)) => match output.get(end + 1..end + 1 + size) {
-                Some(blob) => Ok(Some(blob.to_vec())),
-                None => bail!("git cat-file gave a blob shorter than its {size} bytes"),
-            },
-            (Some(_), Some(_), Some(_)) => Ok(None),
-            _ if header.ends_with(b" missing") => Ok(None),
-            _ => bail!("git cat-file answered {}", String::from_utf8_lossy(header)),
-        }
+        let askable = |spec: &OsStr| !spec.as_bytes().contains(&b'\n');
+        let input = specs
+            .iter()
+            .filter(|spec| askable(spec))
+            .flat_map(|spec| spec.as_bytes().iter().chain(b"\n"))
+            .copied()
+            .collect::<Vec<_>>();
+        let output = match input.is_empty() {
+            true => Vec::new(),
+            false => self
+                .git()
+                .args(["cat-file", "--batch"])
+                .feed(&input, &[0])?,
+        };
+        let mut answers = Answers(&output);
+        specs
+            .iter()
+            .map(|spec| match askable(spec) {
+                true => answers.next_blob(),
+                false => Ok(None),
+            })
+            .collect()
     }
 
     /// A git command run in the root, with every pathspec taken literally so a selected path never expands as
@@ -142,6 +138,41 @@ impl Repo {
             // the user runs their own git command. Gits before 2.15 ignore it.
             .env("GIT_OPTIONAL_LOCKS", "0");
         command
+    }
+}
+
+/// What `git cat-file --batch` printed, not yet read: an answer per name asked for, in order.
+struct Answers<'a>(&'a [u8]);
+
+impl Answers<'_> {
+    /// The next answer's blob; `None` for a missing object or one that is not a blob.
+    fn next_blob(&mut self) -> rootcause::Result<Option<Vec<u8>>> {
+        let Some(end) = self.0.iter().position(|byte| *byte == b'\n') else {
+            bail!("git cat-file answered fewer names than it was asked");
+        };
+        let header = &self.0[..end];
+        // `<id> <type> <size>`, or `<spec> missing`, where the spec may hold spaces.
+        let fields = header.split(|byte| *byte == b' ').collect::<Vec<_>>();
+        let size = fields
+            .get(2)
+            .filter(|_| fields.len() == 3)
+            .and_then(|size| std::str::from_utf8(size).ok()?.parse::<usize>().ok());
+        match (fields.get(1), size) {
+            (Some(kind), Some(size)) => {
+                // The contents are followed by a newline of their own.
+                let Some(object) = self.0.get(end + 1..end + 1 + size) else {
+                    bail!("git cat-file gave an object shorter than its {size} bytes");
+                };
+                let blob = (*kind == b"blob").then(|| object.to_vec());
+                self.0 = self.0.get(end + 2 + size..).unwrap_or_default();
+                Ok(blob)
+            }
+            _ if header.ends_with(b" missing") => {
+                self.0 = &self.0[end + 1..];
+                Ok(None)
+            }
+            _ => bail!("git cat-file answered {}", String::from_utf8_lossy(header)),
+        }
     }
 }
 
@@ -250,13 +281,17 @@ impl CommandExt for Command {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
-            // Writing all of stdin before reading any output only suits a command that reads all its input first,
-            // as git apply does (read_patch_file in git's apply.c); otherwise both pipes can fill.
-            let written = child
-                .stdin
-                .take()
-                .map_or(Ok(()), |mut stdin| stdin.write_all(input));
-            let output = child.wait_with_output()?;
+            // Written while the output is read, so a command that answers as it reads, as git cat-file --batch does,
+            // cannot fill both pipes.
+            let stdin = child.stdin.take();
+            let (written, output) = std::thread::scope(|scope| {
+                let writer =
+                    scope.spawn(|| stdin.map_or(Ok(()), |mut stdin| stdin.write_all(input)));
+                let output = child.wait_with_output();
+                (writer.join(), output)
+            });
+            let written = written.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let output = output?;
             // A command that exits before reading breaks the pipe; its own error says why.
             match written {
                 Err(error) if output.status.success() => Err(error),
@@ -363,5 +398,54 @@ mod tests {
     #[test]
     fn unrecognised_version_output_is_an_error() {
         assert!(Version::check_git(b"hub version 2.14.2\n").is_err());
+    }
+
+    #[test]
+    fn blobs_answers_each_spec_in_order_whatever_it_names() {
+        let repo = TempRepo::new();
+        repo.write("a b", "a\n");
+        repo.write("dir/c", "c\n");
+        repo.commit_all();
+
+        let blobs = repo.repo().blobs(&[
+            OsStr::new("HEAD:gone with spaces"),
+            OsStr::new("HEAD:a b"),
+            OsStr::new("HEAD:dir"),
+            OsStr::new("HEAD:new\nline"),
+            OsStr::new("HEAD:dir/c"),
+        ]);
+
+        let expected = [
+            None,
+            Some(b"a\n".to_vec()),
+            None,
+            None,
+            Some(b"c\n".to_vec()),
+        ];
+        assert_eq!(blobs.unwrap(), expected);
+    }
+
+    #[test]
+    fn blobs_reads_more_than_a_pipe_holds_each_way() {
+        let repo = TempRepo::new();
+        repo.write("a", "a\n");
+        repo.commit_all();
+        let id = String::from_utf8(repo.git(["rev-parse", "HEAD:a"])).unwrap();
+        let root = repo.path().to_path_buf();
+        let (sent, read) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let specs = vec![OsStr::new(id.trim_end()); 4000];
+            let blobs = Repo::discover(&root)
+                .unwrap()
+                .blobs(&specs)
+                .map(|blobs| blobs.len());
+            sent.send(blobs.unwrap()).unwrap();
+        });
+
+        assert_eq!(
+            read.recv_timeout(std::time::Duration::from_secs(30)),
+            Ok(4000)
+        );
     }
 }

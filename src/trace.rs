@@ -145,7 +145,7 @@ mod tests {
         let printed = format!("{} blob 6\nhello\n\n", id.trim_end()).len();
 
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-            repo.repo().blob(OsStr::new("HEAD:a")).unwrap();
+            repo.repo().blobs(&[OsStr::new("HEAD:a")]).unwrap();
         });
         let path = trace.finish();
 

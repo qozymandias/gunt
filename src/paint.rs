@@ -2,8 +2,8 @@
 //! worker thread so moving through a list never waits on nvim.
 
 use std::{
-    collections::{HashMap, HashSet},
-    ffi::OsString,
+    collections::{BTreeSet, HashMap, HashSet},
+    ffi::{OsStr, OsString},
     io::ErrorKind,
     ops::Range,
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -27,6 +27,9 @@ use crate::{
 
 /// How many snapshots' highlighting the worker keeps; past it, only those of the last job are kept.
 const CACHED_SNAPSHOTS: usize = 64;
+
+/// A job's blobs by revision spec, read in one go.
+type Blobs = HashMap<OsString, Option<Vec<u8>>>;
 
 /// Highlighting for the diff shown, under the colourscheme's `theme`.
 #[derive(Debug)]
@@ -85,11 +88,23 @@ impl Snapshot {
         }
     }
 
-    /// Its contents; `None` when it has none to highlight: gone, as after a change since the diff was read, or
-    /// not a file, such as a submodule. A symlink's are its target, as git diffs it.
-    fn read(&self, repo: &Repo) -> rootcause::Result<Option<Vec<u8>>> {
+    /// The revision spec of the blob it is, if it is one.
+    fn spec(&self) -> Option<&OsStr> {
+        match &self.source {
+            Source::Blob(spec) => Some(spec),
+            Source::Worktree => None,
+        }
+    }
+
+    /// Its contents, a blob's from `blobs`, read ahead by spec; `None` when it has none to highlight: gone, as after
+    /// a change since the diff was read, or not a file, such as a submodule. A symlink's are its target, as git
+    /// diffs it.
+    fn read(&self, repo: &Repo, blobs: &Blobs) -> rootcause::Result<Option<Vec<u8>>> {
         let path = match &self.source {
-            Source::Blob(spec) => return repo.blob(spec),
+            Source::Blob(spec) => match blobs.get(spec) {
+                Some(blob) => return Ok(blob.clone()),
+                None => bail!("{} was not read ahead", spec.display()),
+            },
             Source::Worktree => repo.root().join(&self.path),
         };
         let read = std::fs::symlink_metadata(&path).and_then(|metadata| match metadata {
@@ -304,12 +319,26 @@ impl Painter {
             Some(theme) => theme,
             None => *self.theme.insert(job.client.theme()?),
         };
+        let specs = job
+            .sections
+            .iter()
+            .flat_map(|section| [&section.old, &section.new])
+            .flatten()
+            .filter_map(|lines| lines.snapshot.spec())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let blobs = specs
+            .iter()
+            .map(|spec| spec.to_os_string())
+            .zip(self.repo.blobs(&specs)?)
+            .collect::<Blobs>();
         let sections = job
             .sections
             .into_iter()
             .map(|section| {
-                let old = self.side(&job.client, section.old)?;
-                let new = self.side(&job.client, section.new)?;
+                let old = self.side(&job.client, section.old, &blobs)?;
+                let new = self.side(&job.client, section.new, &blobs)?;
                 Ok(SectionPaint {
                     old: old.spans,
                     new: new.spans,
@@ -338,11 +367,16 @@ impl Painter {
 
     /// The spans of `lines` by number, whether the snapshot's filetype has no highlighter, and what encloses its
     /// anchored hunks.
-    fn side(&mut self, client: &Client, lines: Option<Lines>) -> rootcause::Result<SidePaint> {
+    fn side(
+        &mut self,
+        client: &Client,
+        lines: Option<Lines>,
+        blobs: &Blobs,
+    ) -> rootcause::Result<SidePaint> {
         let Some(lines) = lines else {
             return Ok(SidePaint::default());
         };
-        let Some(text) = lines.snapshot.read(&self.repo)? else {
+        let Some(text) = lines.snapshot.read(&self.repo, blobs)? else {
             return Ok(SidePaint::default());
         };
         let snapshot = text.split(|byte| *byte == b'\n').collect::<Vec<_>>();
@@ -541,7 +575,7 @@ mod tests {
     use crate::{
         diff_load::{DiffJob, DiffLoader},
         nvim::{Config, Server},
-        test_support::TempRepo,
+        test_support::{TempRepo, traced},
     };
 
     fn started(repo: &TempRepo) -> Server {
@@ -786,6 +820,45 @@ mod tests {
             .unwrap();
 
         assert!(painter.cache.len() <= CACHED_SNAPSHOTS);
+    }
+
+    #[test]
+    fn a_directory_is_painted_from_one_read_of_all_its_blobs() {
+        let repo = TempRepo::new();
+        ["d/a.lua", "d/b.lua", "d/c.lua"]
+            .iter()
+            .for_each(|path| repo.write(path, "local a = 1\n"));
+        repo.commit_all();
+        ["d/a.lua", "d/b.lua", "d/c.lua"]
+            .iter()
+            .for_each(|path| repo.write(path, "local b = 2\n"));
+        repo.git(["add", "d/a.lua", "d/b.lua"]);
+        repo.write("d/a.lua", "local c = 3\n");
+        let server = started(&repo);
+        let files = repo.repo().status().unwrap().files;
+        let diff = diff(
+            &repo,
+            DiffJob::Dir {
+                path: PathBuf::from("d"),
+                files,
+            },
+        );
+        let mut painter = Painter::new(repo.repo());
+
+        let mut painted = None;
+        let written = traced(|| {
+            painted = Some(painter.paint(PaintJob::new(server.client().unwrap(), 0, &diff)));
+        });
+
+        let reads = written.matches(r#""subcommand":"cat-file""#).count();
+        assert_eq!(reads, 2, "one read, as a begin and an end: {written}");
+        let paint = painted.unwrap().unwrap();
+        let painted_lines = paint
+            .sections
+            .iter()
+            .map(|section| (section.old.len(), section.new.len()))
+            .collect::<Vec<_>>();
+        assert_eq!(painted_lines, [(1, 1), (1, 1), (1, 1), (1, 1)]);
     }
 
     #[test]
