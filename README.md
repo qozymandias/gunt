@@ -12,7 +12,7 @@ one) selected.
   headers where treesitter finds them, and the headers of test-code hunks tinted.
 - A commit log that marks which commits are on your branch and which are on the branch it was based on; open a
   commit to browse its files and diffs the same way.
-- A shell pane along the bottom that survives trips into nvim and back.
+- A shell pane along the bottom, shown and hidden with `t`, that survives trips into nvim and back.
 - The status line shows what nvim's language servers are doing, so you know whether the next `e` lands warm.
 
 ## Install
@@ -38,11 +38,13 @@ Opens the repository containing the directory `path` (default: the current direc
 
 | Key | Where | Action |
 |---|---|---|
-| `Tab` / `Shift-Tab` | any pane | cycle Files, Log and Terminal (with a commit open: its files and Terminal) |
+| `Tab` / `Shift-Tab` | any pane | cycle Files, Log and a shown Terminal (with a commit open: its files and Terminal) |
+| `t` | any pane | show the Terminal, with the keys in the shell; again, hide it (hidden at launch) |
 | `e` | any pane | edit the selected file in nvim, where `nvim <file>` would open it; from a commit, at the hunk |
 | `r` | any pane | refresh |
 | `q` | any pane | quit; with unsaved nvim buffers, asks first (see below) |
 | `c` | any pane | commit what is staged, with a one-line message (see below) |
+| `P` | any pane | push the current branch (see below) |
 | `Ctrl-d` / `Ctrl-u` | any pane | scroll the diff (the shell's scrollback in the Terminal pane) |
 | `j` / `k`, arrows | Files, Log | move |
 | `Ctrl-j` / `Ctrl-k` | Files, Log | move half a page |
@@ -67,6 +69,13 @@ the diff pane shows everything they printed, scrolled with `Ctrl-d` / `Ctrl-u` f
 other key. Pasting several lines commits at the first newline. GPG signing that asks for a passphrase in the
 terminal (pinentry-curses) is likely to hang, as the prompt has no terminal to draw on (UNVERIFIED); use a GUI
 pinentry or a cached passphrase.
+
+`P` pushes the current branch, and only it, to the same-named branch on its push remote (`branch.<b>.pushRemote`,
+else `remote.pushDefault`, else its upstream's remote). A branch without an upstream is pushed to the only remote,
+else to `origin`, and that becomes its upstream. Neither git nor ssh may prompt, so credentials must come from a
+credential helper or ssh-agent. A refused push is shown in the diff pane as a refused commit is. If the remote has
+commits you rewrote (an amend or a rebase), gunt asks whether to force it: `y` pushes with `--force-with-lease`,
+any other key leaves it.
 
 In nvim, `<leader>gg` (normal mode), or `:q`, `:wq`, `ZZ` and the like on the last window, return to gunt.
 Quitting with unsaved buffers follows nvim's own rules.

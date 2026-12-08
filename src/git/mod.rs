@@ -3,10 +3,10 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    io::Write,
+    io::{Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, ExitStatus, Output, Stdio},
 };
 
 use rootcause::prelude::*;
@@ -17,6 +17,7 @@ pub mod commit;
 pub mod diff;
 pub mod log;
 pub mod patch;
+pub mod push;
 pub mod stage;
 pub mod status;
 
@@ -212,9 +213,32 @@ trait CommandExt {
         accept: &[i32],
         output: impl FnOnce(&mut Self) -> std::io::Result<Output>,
     ) -> rootcause::Result<Vec<u8>>;
+
+    /// Runs to completion with no stdin, and stdout and stderr in one pipe, so the output keeps the order it was
+    /// printed in. Fails only when the command cannot be run.
+    fn run_merged(&mut self) -> rootcause::Result<(ExitStatus, Vec<u8>)>;
 }
 
 impl CommandExt for Command {
+    fn run_merged(&mut self) -> rootcause::Result<(ExitStatus, Vec<u8>)> {
+        let (mut reader, writer) = std::io::pipe().context("opening a pipe for git")?;
+        let mut child = self
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone().context("opening a pipe for git")?)
+            .stderr(writer)
+            .spawn()
+            .context("spawning git")?;
+        // The command keeps copies of the pipe's write end until it is dropped or reconfigured; without this the
+        // read below would never see the end.
+        self.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut output = Vec::new();
+        // Waited for even when the read fails, so git never lingers as a zombie.
+        let read = reader.read_to_end(&mut output);
+        let status = child.wait().context("waiting for git")?;
+        read.context("reading git's output")?;
+        Ok((status, output))
+    }
+
     fn run(&mut self, accept: &[i32]) -> rootcause::Result<Vec<u8>> {
         self.run_with(accept, Command::output)
     }

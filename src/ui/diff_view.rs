@@ -15,7 +15,7 @@ use ratatui::{
 
 use super::{Outline, Sanitiser, sanitise};
 use crate::{
-    app::{App, Diff, DirFile, Focus, Pane, Section, Select},
+    app::{Action, App, Diff, DirFile, Focus, Pane, Section, Select},
     git::{
         diff::{Content, DiffLine, FileDiff, Hunk, LineKind, Newline, Side},
         status::{Change, Entry},
@@ -51,8 +51,9 @@ impl App {
             .map_or(Style::new(), |paint| paint.theme.base());
         let block = self.outline(outline).block(title).style(base);
         let inner = block.inner(area);
-        let rows = match (&self.commit_prompt.refusal, &self.diff) {
+        let rows = match (&self.refusal, &self.diff) {
             (Some(refusal), _) => refusal
+                .output
                 .lines()
                 .flat_map(|line| wrap(&sanitise(line.as_bytes()), usize::from(inner.width)))
                 .map(Line::raw)
@@ -110,7 +111,7 @@ impl App {
         self.diff_height = usize::from(inner.height);
         self.diff_rows = rows.len();
         // A shorter pane, on resize, can leave the line cursor below the view.
-        if self.commit_prompt.refusal.is_none() {
+        if self.refusal.is_none() {
             self.scroll_to_line();
         }
         // The diff may have shrunk since the last scroll, on refresh or resize.
@@ -130,8 +131,12 @@ impl App {
     /// `<sides>: <path>` for a file, `<commit>: <path>` for an open commit's file, `<dir>/ (<n> files)` for a
     /// directory.
     fn diff_title(&self) -> String {
-        if self.commit_prompt.refusal.is_some() {
-            return " Commit refused ".to_owned();
+        if let Some(refusal) = &self.refusal {
+            return match refusal.of {
+                Action::Commit => " Commit refused ",
+                Action::Push => " Push refused ",
+            }
+            .to_owned();
         }
         if self.diff_load.is_pending() {
             return " Diff (loading) ".to_owned();

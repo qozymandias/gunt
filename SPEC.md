@@ -24,9 +24,10 @@ plain, exactly as `nvim <file>` would show the file.
    that project root). gunt puts nothing of its own into the buffer.
 5. I press `<leader>gg` in nvim, or `:q` / `ZZ` on the last window, and I am back in gunt with the hunk under
    my nvim cursor selected and the status and diff refreshed.
-6. I Tab to the terminal pane along the bottom, press Enter, and run commands in my shell in the repo root
-   (tests, `git log`, a build). Esc Esc hands the keys back to gunt, which refreshes the status. The shell, its
-   history and anything still running survive a trip into nvim and back.
+6. I press `t` to show the terminal pane along the bottom, with the keys in my shell, and run commands in the
+   repo root (tests, `git log`, a build). Esc Esc hands the keys back to gunt, which refreshes the status; `t`
+   hides the pane again. The shell, its history and anything still running survive hiding the pane and a trip
+   into nvim and back.
 7. Back in gunt after `e`, I see in the status line what the server's language servers are doing (for example
    rust-analyzer indexing, with its percentage), and when they are ready, so I know whether the next `e`
    lands in a warm LSP.
@@ -199,17 +200,20 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   filetype is tried. A request that fails shows in gunt's message line.
 
 **Terminal pane**
-- Layout: a full-width strip along the bottom, above the status line, a third of the height (at least 3
-  rows); the lists and diff share the rest as before.
+- Layout: hidden at launch. Shown, a full-width strip along the bottom, above the status line, a third of the
+  height (at least 3 rows); the lists and diff share the rest, and all of the height while it is hidden.
+- Showing and hiding: `t`, outside input mode, shows the pane with the keys in the shell (input mode; a shell
+  that exited or never started is restarted first, as Enter does). `t` again hides it, the focus moving to
+  Files if the terminal had it. The shell runs on while hidden.
 - Shell: a login shell, `$SHELL` if executable, else the passwd entry's shell, cwd the repo root,
   `TERM=xterm-256color`, started on a pty at gunt launch alongside the nvim server. One shell per gunt process.
   A reader thread drains the pty into a `vt100` parser continuously, including while gunt is suspended in nvim,
   so the shell never blocks on a full pty buffer and its output is on screen on return. A writer thread feeds
   it keys, so a program that is not reading its input cannot block gunt.
-- Focus: Tab cycles Files -> Log -> Terminal -> Files; BackTab reverses. While a commit is open, Tab and
-  BackTab go between its files and the terminal, as the Files list is hidden. The pane with the keys has a
-  thick bold cyan outline and every other pane a thin dark grey one; while the quit prompt is open it has the
-  thick outline and every pane the thin one. Focusing the terminal
+- Focus: Tab cycles Files -> Log -> Terminal -> Files; BackTab reverses; a hidden terminal is skipped. While a
+  commit is open, Tab and BackTab go between its files and the terminal, as the Files list is hidden. The pane
+  with the keys has a thick bold cyan outline and every other pane a thin dark grey one; while the quit prompt
+  is open it has the thick outline and every pane the thin one. Focusing the terminal
   only highlights it: gunt keys (`q`, `e`, `r`, Tab) still act, `e` on the file last selected in a list.
   Ctrl-c never quits gunt: on the focused terminal it enters input mode and goes to the shell, as it does in
   input mode; it cancels the nvim waits above, and otherwise does nothing. Once the TUI is up gunt also
@@ -345,6 +349,36 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 - Known limits: pasting several lines commits at the first newline, as bracketed paste is off; a GPG signing
   prompt in the terminal (pinentry-curses) has no terminal to draw on (UNVERIFIED); staging while a commit runs
   can fail on `index.lock`, and says so.
+
+**Push (`P`)**
+- `P` in any pane, outside the terminal's input mode, runs `git push --porcelain` for the current branch on a
+  thread of its own, stdin closed and stdout and stderr in one pipe, as commit does. The status line says
+  `pushing...` meanwhile; `P` again says `a push is already running`, and `q` says `a push is running - quit
+  once it finishes` and stays. Traced as a `git` span, subcommand `push`, with an `outcome` of `pushed`,
+  `rejected` or `refused`.
+- Where: only the current branch, as `refs/heads/<b>:refs/heads/<b>`, so `push.default` (`matching` among them)
+  never moves another branch, and a branch tracking a differently named one (`feat` on `origin/main`) pushes to
+  its own name. The remote is the first of `branch.<b>.pushRemote`, `remote.pushDefault` and `branch.<b>.remote`,
+  git's order; with none configured, the only remote, else `origin`, else the status line says there is no remote
+  to push to. A branch with no `branch.<b>.merge` is pushed with `--set-upstream`. On a detached `HEAD` the status
+  line says `HEAD is detached; check out a branch to push it`.
+- No prompts: `GIT_TERMINAL_PROMPT=0`, and ssh with `-o BatchMode=yes` appended to the command git would run
+  (`GIT_SSH_COMMAND`, else `core.sshCommand`, else `ssh`; git's order in `connect.c`). Credentials must come from
+  a credential helper or ssh-agent. `GIT_SSH` alone is left as it is, as it may not take ssh's options.
+- Pushed: both lists are refreshed, so the log shows the remote-tracking ref at the new commit.
+- Refused: the diff pane is titled `Push refused` and shows everything git, its hooks and the remote printed,
+  as for a refused commit.
+- Rejected for want of force (a porcelain line `!<tab><from>:<to><tab>[rejected] (non-fast-forward)`, after an
+  amend or a rebase): shown as a refusal, and the status line asks `push rejected as not a fast-forward - force
+  it with lease? y/n`, over any message. While keys go to the commit message or the shell, the question waits
+  until they no longer do, so a `y` typed there forces nothing. `y` pushes the rejected branch again with
+  `--force-with-lease`, even if
+  `HEAD` has moved since; `^d`/`^u` scroll and keep asking; any other key is a no and does nothing else. A
+  refused commit arriving meanwhile replaces the question. A rejection for `fetch first` (remote commits never
+  fetched) is not offered force, as `--force-with-lease` would refuse it too.
+- Known limits: a `GIT_SSH_COMMAND` or `core.sshCommand` that is not OpenSSH-compatible (plink) fails on the
+  appended `-o`; a `GIT_SSH` program, or an explicit `-o BatchMode=no` in the ssh command, can still ask on the
+  terminal; that `GIT_TERMINAL_PROMPT=0` stops an HTTPS username prompt is UNVERIFIED by test.
 
 **Files list**
 - One list, titled `Files (<n>)` with `n` the number of paths, replaces the Unstaged and Staged lists: one
@@ -638,7 +672,7 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
 7. On the last return, nvim's cursor line maps to the hunk containing it, or to the nearest hunk when the
    line is outside all hunks.
 8. Terminal pane, walked through live in tmux:
-   - Tab from Log focuses the terminal; Tab again focuses Files. Focused but not in input mode, `q`
+   - With the terminal shown, Tab from Log focuses it; Tab again focuses Files. Focused but not in input mode, `q`
      and `e` act as gunt keys.
    - After Enter, `q`, Tab, Ctrl-c and a single Esc reach the shell; Esc Esc returns to gunt keys and the
      status shows a file created from the shell.
@@ -741,6 +775,11 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
   read on the main thread (`r`, the return from nvim, staging). Reads now run on a worker; `space` waits for
   a pending one, as staging decides on the status. The startup read stays on the main thread, as there is
   nothing to show before it.
+- 2026-12-08, push: `P` pushes the current branch, setting an upstream (the only remote, else `origin`) where
+  there is none; a non-fast-forward rejection asks y/n to force with lease; git and ssh never prompt. All three
+  chosen by the user. Force is offered only for `non-fast-forward`, never for `fetch first`.
+- 2026-12-08, terminal hidden by default: `t` shows it with the keys in the shell and hides it again; Tab skips
+  it while hidden. Chosen by the user.
 
 ## Open Questions
 

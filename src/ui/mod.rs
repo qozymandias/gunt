@@ -18,6 +18,8 @@ use ratatui::{
 
 use crate::app::{App, Focus, Keys, Pane, Select};
 
+const FORCE_PROMPT: &str = "push rejected as not a fast-forward - force it with lease? y/n";
+
 /// A pane's border: thick and bright while the pane has the keys, dim otherwise, so focus reads at a glance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outline {
@@ -51,24 +53,26 @@ impl App {
     fn hints(&self) -> &'static str {
         match (self.pane, self.focus) {
             (Pane::Files, Focus::Files) => {
-                "j/k move  ^j/^k page  enter hunks/fold  e edit  space stage  c commit  ` tree  tab pane  \
-                 ^d/^u scroll  r refresh  q quit"
+                "j/k move  enter hunks/fold  e edit  space stage  c commit  P push  ` tree  tab pane  \
+                 t terminal  r refresh  q quit"
             }
             (Pane::Files, Focus::Log) if self.log.files.is_some() => {
-                "j/k move  ^j/^k page  enter hunks/fold  e edit  ` tree  esc log  c commit  tab pane  \
-                 ^d/^u scroll  r refresh  q quit"
+                "j/k move  enter hunks/fold  e edit  ` tree  esc log  c commit  P push  tab pane  \
+                 t terminal  r refresh  q quit"
             }
             (Pane::Files, Focus::Log) => {
-                "j/k move  ^j/^k page  enter files  c commit  tab pane  r refresh  q quit"
+                "j/k move  ^j/^k page  enter files  c commit  P push  tab pane  t terminal  r refresh  q quit"
             }
             (Pane::Diff(Select::Hunks), _) => {
-                "j/k hunk  v lines  space stage  c commit  e edit  esc files  ^d/^u scroll  r refresh  q quit"
+                "j/k hunk  v lines  space stage  c commit  P push  e edit  esc files  t terminal  ^d/^u scroll  \
+                 r refresh  q quit"
             }
             (Pane::Diff(Select::Lines { .. }), _) => {
-                "j/k line  v anchor  space stage  c commit  esc hunks  e edit  ^d/^u scroll  r refresh  q quit"
+                "j/k line  v anchor  space stage  c commit  P push  esc hunks  e edit  t terminal  \
+                 ^d/^u scroll  r refresh  q quit"
             }
             (Pane::Terminal(Keys::Gunt), _) => {
-                "enter type  ^d/^u scroll  e edit  c commit  tab pane  r refresh  q quit"
+                "enter type  t hide  ^d/^u scroll  e edit  c commit  P push  tab pane  r refresh  q quit"
             }
             (Pane::Terminal(Keys::Shell | Keys::ShellHoldingEsc(_)), _) => {
                 "TERMINAL - Esc Esc to leave"
@@ -81,8 +85,11 @@ impl App {
     /// Builds the frame; the rest of `draw` is writing what changed to the terminal.
     #[tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, frame: &mut Frame) {
-        // A third of the height for the terminal, but never fewer rows than its borders and one line.
-        let terminal_rows = (frame.area().height / 3).max(3);
+        // A third of the height for a shown terminal, but never fewer rows than its borders and one line.
+        let terminal_rows = match self.terminal_shown {
+            true => (frame.area().height / 3).max(3),
+            false => 0,
+        };
         let [main, terminal, status_line] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(terminal_rows),
@@ -99,8 +106,11 @@ impl App {
         }
         self.render_log(frame, log);
         self.render_diff(frame, diff);
-        self.render_terminal(frame, terminal);
+        if self.terminal_shown {
+            self.render_terminal(frame, terminal);
+        }
         let status = match &self.message {
+            _ if self.is_asking_force() => Line::styled(FORCE_PROMPT, Style::new().yellow()),
             // git's stderr can run to several lines; the status line has one.
             Some(message) => {
                 let message = message.lines().collect::<Vec<_>>().join(" ");
@@ -109,6 +119,7 @@ impl App {
             None if self.commit_prompt.is_pending() => {
                 Line::styled("committing...", Style::new().dark_gray())
             }
+            None if self.push.is_pending() => Line::styled("pushing...", Style::new().dark_gray()),
             None if self.refresh_load.is_noticed() => {
                 Line::styled("refreshing...", Style::new().dark_gray())
             }
@@ -116,13 +127,13 @@ impl App {
         };
         let lsp = self.lsp_line();
         let width = |line: &Line| u16::try_from(line.width()).unwrap_or(u16::MAX);
-        // A message keeps its width and the LSP clients get the rest; key hints give way to them instead.
-        let (fixed, constraints) = match self.message {
-            Some(_) => (
+        // A message or question keeps its width and the LSP clients get the rest; key hints give way to them instead.
+        let (fixed, constraints) = match self.message.is_some() || self.is_asking_force() {
+            true => (
                 width(&status),
                 [Constraint::Length(width(&status)), Constraint::Fill(1)],
             ),
-            None => (
+            false => (
                 width(&lsp),
                 [Constraint::Fill(1), Constraint::Length(width(&lsp))],
             ),
@@ -198,7 +209,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        app::QuitPrompt,
+        app::{Action, QuitPrompt, Refusal},
         nvim::{self, ClientState, LspClient, Rgb, Task, Theme},
         paint::{Paint, SectionPaint},
         test_support::TempRepo,
@@ -1038,7 +1049,7 @@ mod tests {
         let mut app = repo.app();
         app.diff_scroll = 100;
 
-        let terminal = draw(&mut app, 40, 10);
+        let terminal = draw(&mut app, 40, 7);
 
         // 11 rows (header and 10 lines) in a 4-row pane.
         assert_eq!(app.diff_scroll, 7);
@@ -1159,7 +1170,7 @@ mod tests {
             app.handle(KeyEvent::from(KeyCode::Char(ch)));
         });
 
-        let mut terminal = draw(&mut app, 72, 17);
+        let mut terminal = draw(&mut app, 72, 12);
 
         terminal.backend_mut().assert_cursor_position((9, 4));
         insta::assert_snapshot!(terminal.backend());
@@ -1173,7 +1184,7 @@ mod tests {
         app.commit_prompt.open = true;
         app.commit_prompt.draft = "word ".repeat(20) + "end";
 
-        let mut terminal = draw(&mut app, 40, 17);
+        let mut terminal = draw(&mut app, 40, 12);
 
         let row = (0..40)
             .map(|x| terminal.backend().buffer()[(x, 4)].symbol().to_owned())
@@ -1187,9 +1198,76 @@ mod tests {
         let repo = TempRepo::new();
         repo.write("f.txt", "x\n");
         let mut app = repo.app();
-        app.commit_prompt.refusal = Some("lint failed:\n\tsrc/main.rs: unused import\n".to_owned());
+        app.refusal = Some(Refusal {
+            of: Action::Commit,
+            output: "lint failed:\n\tsrc/main.rs: unused import\n".to_owned(),
+        });
 
         insta::assert_snapshot!(draw(&mut app, 72, 12).backend());
+    }
+
+    #[test]
+    fn a_rejected_push_shows_what_git_printed_and_asks_to_force_in_the_status_line() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        app.refusal = Some(Refusal {
+            of: Action::Push,
+            output: "!\trefs/heads/master:refs/heads/master\t[rejected] (non-fast-forward)\n"
+                .to_owned(),
+        });
+        app.push.asking_force = Some("master".to_owned());
+
+        let terminal = draw(&mut app, 100, 12);
+
+        let status = (0..100)
+            .map(|x| terminal.backend().buffer()[(x, 11)].symbol().to_owned())
+            .collect::<String>();
+        assert!(status.starts_with(FORCE_PROMPT), "{status}");
+        insta::assert_snapshot!(terminal.backend());
+    }
+
+    #[test]
+    fn the_force_question_is_shown_over_an_older_message() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+        app.message = Some("a push is already running".to_owned());
+        app.push.asking_force = Some("master".to_owned());
+
+        let terminal = draw(&mut app, 100, 12);
+
+        let status = (0..100)
+            .map(|x| terminal.backend().buffer()[(x, 11)].symbol().to_owned())
+            .collect::<String>();
+        assert!(status.starts_with(FORCE_PROMPT), "{status}");
+    }
+
+    #[test]
+    fn the_force_question_waits_while_keys_go_to_the_commit_message_or_the_shell() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+        app.push.asking_force = Some("master".to_owned());
+        let status = |app: &mut App| {
+            let terminal = draw(app, 100, 12);
+            (0..100)
+                .map(|x| terminal.backend().buffer()[(x, 11)].symbol().to_owned())
+                .collect::<String>()
+        };
+
+        app.commit_prompt.open = true;
+        let committing = status(&mut app);
+        app.commit_prompt.open = false;
+        app.terminal_shown = true;
+        app.pane = Pane::Terminal(Keys::Shell);
+        let typing = status(&mut app);
+
+        assert_eq!(
+            (
+                committing.starts_with(FORCE_PROMPT),
+                typing.starts_with(FORCE_PROMPT)
+            ),
+            (false, false)
+        );
     }
 
     #[test]
@@ -1197,7 +1275,10 @@ mod tests {
         let repo = TempRepo::new();
         repo.write("f.txt", "x\n");
         let mut app = repo.app();
-        app.commit_prompt.refusal = Some(format!("lint: {}END\n", "x".repeat(80)));
+        app.refusal = Some(Refusal {
+            of: Action::Commit,
+            output: format!("lint: {}END\n", "x".repeat(80)),
+        });
 
         let terminal = draw(&mut app, 72, 12);
 
@@ -1214,6 +1295,7 @@ mod tests {
         let repo = TempRepo::new();
         repo.write("f.txt", "x\n");
         let mut app = repo.app();
+        app.terminal_shown = true;
         app.handle(KeyEvent::from(KeyCode::BackTab));
         draw(&mut app, 72, 15);
         let shell = app.shell.as_mut().unwrap();
@@ -1229,6 +1311,7 @@ mod tests {
         let repo = TempRepo::new();
         repo.write("f.txt", "x\n");
         let mut app = repo.app();
+        app.terminal_shown = true;
         app.handle(KeyEvent::from(KeyCode::BackTab));
         draw(&mut app, 72, 15);
         let shell = app.shell.as_mut().unwrap();
@@ -1268,6 +1351,7 @@ mod tests {
         let repo = TempRepo::new();
         repo.write("f.txt", "x\n");
         let mut app = repo.app();
+        app.terminal_shown = true;
         let outlines = |app: &mut App| {
             let terminal = draw(app, 72, 15);
             let buffer = terminal.backend().buffer();
@@ -1348,8 +1432,7 @@ mod tests {
         let repo = TempRepo::new();
         repo.write("f.txt", "x\n");
         let mut app = repo.app();
-        app.handle(KeyEvent::from(KeyCode::BackTab));
-        app.handle(KeyEvent::from(KeyCode::Enter));
+        app.handle(KeyEvent::from(KeyCode::Char('t')));
 
         insta::assert_snapshot!(draw(&mut app, 72, 15).backend());
     }

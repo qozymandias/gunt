@@ -27,6 +27,7 @@ use crate::{
         diff::{DiffLine, FileDiff, Hunk, LineKind, Side},
         log::{Changes, Commit, History},
         patch::Selection,
+        push::{Force, PushOutcome},
         status::{Entry, File, Status},
     },
     nvim::{Edit, LspClient, Server},
@@ -45,6 +46,8 @@ const ESC_PAIR: Duration = Duration::from_millis(300);
 
 const COMMIT_STOPPED: &str = "the commit thread stopped without saying how git commit went";
 const COMMIT_RUNNING: &str = "a commit is running - quit once it finishes";
+const PUSH_STOPPED: &str = "the push thread stopped without saying how git push went";
+const PUSH_RUNNING: &str = "a push is running - quit once it finishes";
 
 pub struct App {
     pub(crate) repo: Repo,
@@ -76,6 +79,9 @@ pub struct App {
     /// Open while asking what to do with nvim's unsaved buffers before quitting.
     pub(crate) quit_prompt: Option<QuitPrompt>,
     pub(crate) commit_prompt: CommitPrompt,
+    pub(crate) push: Push,
+    /// What git printed when it last refused, shown in the diff pane until the next key that is not a scroll.
+    pub(crate) refusal: Option<Refusal>,
     pub(crate) landing: Option<Landing>,
     /// The terminal pane's shell, or why it is not running.
     pub(crate) shell: Result<Shell, String>,
@@ -85,6 +91,8 @@ pub struct App {
     pub(crate) shell_size: Size,
     /// The nvim server's LSP clients, or why nvim's report of them could not be read.
     pub(crate) lsp: Result<Vec<LspClient>, String>,
+    /// Whether the terminal pane takes a share of the screen and a place in the Tab ring.
+    pub(crate) terminal_shown: bool,
 }
 
 pub(crate) struct QuitPrompt {
@@ -101,8 +109,6 @@ pub(crate) struct CommitPrompt {
     pub(crate) open: bool,
     /// Kept when the prompt closes or git refuses the commit; cleared once committed.
     pub(crate) draft: String,
-    /// What git printed when it last refused, shown in the diff pane until the next key that is not a scroll.
-    pub(crate) refusal: Option<String>,
     pending: Option<Receiver<Result<CommitOutcome, String>>>,
 }
 
@@ -110,6 +116,33 @@ impl CommitPrompt {
     pub(crate) fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
+}
+
+/// The running push, and whether a rejected one waits on y/n to be forced.
+#[derive(Default)]
+pub(crate) struct Push {
+    /// The rejected branch, while the next key answers whether to force it.
+    pub(crate) asking_force: Option<String>,
+    /// The branch being pushed comes back with git's outcome.
+    pending: Option<Receiver<Result<(String, PushOutcome), String>>>,
+}
+
+impl Push {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+pub(crate) struct Refusal {
+    pub(crate) of: Action,
+    /// Everything git, its hooks and the remote printed.
+    pub(crate) output: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Commit,
+    Push,
 }
 
 /// One of the lists in the left column.
@@ -441,6 +474,15 @@ impl Pane {
     }
 }
 
+impl App {
+    /// Whether the next key answers the force question. It waits while keys go to the commit message or the shell,
+    /// so that a `y` typed there forces nothing.
+    pub(crate) fn is_asking_force(&self) -> bool {
+        self.push.asking_force.is_some() && !self.commit_prompt.open && !self.pane.is_typing()
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Cycle {
     Next,
     Previous,
@@ -498,11 +540,14 @@ impl App {
             message: None,
             quit_prompt: None,
             commit_prompt: CommitPrompt::default(),
+            push: Push::default(),
+            refusal: None,
             landing: None,
             shell: Self::spawn_shell(&shell_command, shell_size),
             shell_command,
             shell_size,
             lsp: Ok(Vec::new()),
+            terminal_shown: false,
         };
         app.apply_status(status);
         let log = app.log_job().run(&app.repo);
@@ -535,6 +580,7 @@ impl App {
                 let diff = self.poll_diff();
                 let paint = self.poll_paint();
                 let commit = self.poll_commit();
+                let push = self.poll_push();
                 let refresh = self.poll_refresh();
                 let warm = self.warm_lsp();
                 let lsp = self.update_lsp();
@@ -542,6 +588,7 @@ impl App {
                     || diff
                     || paint
                     || commit
+                    || push
                     || refresh
                     || warm
                     || lsp
@@ -565,6 +612,7 @@ impl App {
             // Note: while keys arrive faster than a frame the idle branch never runs, so a diff read meanwhile is
             // taken here.
             self.poll_commit();
+            self.poll_push();
             self.poll_refresh();
             self.poll_diff();
             self.poll_paint();
@@ -599,11 +647,14 @@ impl App {
             self.type_key(key, now);
             return Flow::Continue;
         }
+        if self.is_asking_force() {
+            self.answer_force(key);
+            return Flow::Continue;
+        }
         // Recorded only here, as a key bound for the shell may be part of a password.
         tracing::Span::current().record("key", tracing::field::display(key.code));
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if !(ctrl && matches!(key.code, KeyCode::Char('d' | 'u')))
-            && self.commit_prompt.refusal.take().is_some()
+        if !(ctrl && matches!(key.code, KeyCode::Char('d' | 'u'))) && self.refusal.take().is_some()
         {
             self.diff_scroll = 0;
         }
@@ -615,14 +666,10 @@ impl App {
             // Note: a stray Ctrl-c (meant for a shell) must not quit; this arm also keeps it off any `c` binding.
             (_, KeyCode::Char('c')) if ctrl => {}
             (_, KeyCode::Char('c')) => self.open_commit_prompt(),
-            (Pane::Terminal(_), KeyCode::Char('d'))
-                if ctrl && self.commit_prompt.refusal.is_none() =>
-            {
+            (Pane::Terminal(_), KeyCode::Char('d')) if ctrl && self.refusal.is_none() => {
                 self.scroll_shell(Scroll::Down);
             }
-            (Pane::Terminal(_), KeyCode::Char('u'))
-                if ctrl && self.commit_prompt.refusal.is_none() =>
-            {
+            (Pane::Terminal(_), KeyCode::Char('u')) if ctrl && self.refusal.is_none() => {
                 self.scroll_shell(Scroll::Up);
             }
             (_, KeyCode::Char('d')) if ctrl => self.scroll_diff(Scroll::Down),
@@ -638,11 +685,19 @@ impl App {
             (_, KeyCode::Char('q')) if self.commit_prompt.is_pending() => {
                 self.message = Some(COMMIT_RUNNING.to_owned());
             }
+            (_, KeyCode::Char('q')) if self.push.is_pending() => {
+                self.message = Some(PUSH_RUNNING.to_owned());
+            }
             (_, KeyCode::Char('q')) => return Flow::TryQuit(None),
+            (_, KeyCode::Char('P')) => match self.repo.branch_to_push() {
+                Ok(branch) => self.start_push(branch, Force::No),
+                Err(report) => self.message = Some(report.format_current_context().to_string()),
+            },
             (_, KeyCode::Char('e')) => return self.edit(),
             (_, KeyCode::Tab) => self.cycle_pane(Cycle::Next),
             (_, KeyCode::BackTab) => self.cycle_pane(Cycle::Previous),
             (_, KeyCode::Char('r')) => self.refresh(),
+            (_, KeyCode::Char('t')) => self.toggle_terminal(),
             (Pane::Files, KeyCode::Char('j') | KeyCode::Down) => self.move_selection(1),
             (Pane::Files, KeyCode::Char('k') | KeyCode::Up) => self.move_selection(-1),
             (Pane::Files, KeyCode::Enter) => self.enter(),
@@ -881,25 +936,32 @@ impl App {
     #[tracing::instrument(skip_all)]
     fn start_commit(&mut self) {
         self.commit_prompt.open = false;
-        let (reply, outcome) = mpsc::channel();
         let repo = self.repo.clone();
         let message = self.commit_prompt.draft.clone();
+        match Self::spawn_worker("commit", move || repo.commit(&message)) {
+            Ok(outcome) => self.commit_prompt.pending = Some(outcome),
+            Err(error) => self.message = Some(format!("spawning git commit: {error}")),
+        }
+    }
+
+    /// Runs `work` on a thread named `name`, traced as the caller is, for the event loop to poll for its outcome.
+    fn spawn_worker<T: Send + 'static>(
+        name: &str,
+        work: impl FnOnce() -> rootcause::Result<T> + Send + 'static,
+    ) -> std::io::Result<Receiver<Result<T, String>>> {
+        let (reply, outcome) = mpsc::channel();
         let trace = dispatcher::get_default(Dispatch::clone);
-        let spawned = thread::Builder::new()
-            .name("commit".to_owned())
+        thread::Builder::new()
+            .name(name.to_owned())
             .spawn(move || {
                 dispatcher::with_default(&trace, || {
-                    let outcome = repo
-                        .commit(&message)
-                        .map_err(|report| report.format_current_context().to_string());
+                    let outcome =
+                        work().map_err(|report| report.format_current_context().to_string());
                     // Note: the send fails only once gunt has quit, when nothing waits for the outcome.
                     let _ = reply.send(outcome);
                 });
-            });
-        match spawned {
-            Ok(_) => self.commit_prompt.pending = Some(outcome),
-            Err(error) => self.message = Some(format!("spawning git commit: {error}")),
-        }
+            })?;
+        Ok(outcome)
     }
 
     /// Shows the pending commit's outcome once git has finished; whether it has, so needs drawing.
@@ -936,12 +998,89 @@ impl App {
                 self.refresh();
                 match outcome {
                     CommitOutcome::Made => self.commit_prompt.draft.clear(),
-                    CommitOutcome::Refused(output) => {
-                        self.commit_prompt.refusal = Some(output);
-                        self.diff_scroll = 0;
-                    }
+                    CommitOutcome::Refused(output) => self.show_refusal(Action::Commit, output),
                 }
             }
+            Err(message) => self.message = Some(message),
+        }
+    }
+
+    /// Shows what git printed in the diff pane, from its top, in place of any push waiting to be forced.
+    fn show_refusal(&mut self, of: Action, output: String) {
+        self.refusal = Some(Refusal { of, output });
+        self.diff_scroll = 0;
+        self.push.asking_force = None;
+    }
+
+    /// Pushes `branch` on a thread of its own, as the network and hooks can take a while.
+    #[tracing::instrument(skip_all)]
+    fn start_push(&mut self, branch: String, force: Force) {
+        if self.push.is_pending() {
+            self.message = Some("a push is already running".to_owned());
+            return;
+        }
+        let repo = self.repo.clone();
+        match Self::spawn_worker("push", move || {
+            repo.push(&branch, force).map(|outcome| (branch, outcome))
+        }) {
+            Ok(outcome) => self.push.pending = Some(outcome),
+            Err(error) => self.message = Some(format!("spawning git push: {error}")),
+        }
+    }
+
+    /// The y/n answer to forcing a rejected push of `branch`, which `y` forces wherever `HEAD` has gone since.
+    /// Half-page keys scroll what git said and keep asking; any other key is a no and does nothing else.
+    fn answer_force(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match (key.code, ctrl) {
+            (KeyCode::Char('d'), true) => self.scroll_diff(Scroll::Down),
+            (KeyCode::Char('u'), true) => self.scroll_diff(Scroll::Up),
+            (code, _) => {
+                let branch = self.push.asking_force.take();
+                self.refusal = None;
+                self.diff_scroll = 0;
+                if let (Some(branch), (KeyCode::Char('y'), false)) = (branch, (code, ctrl)) {
+                    self.start_push(branch, Force::WithLease);
+                }
+            }
+        }
+    }
+
+    /// Shows the pending push's outcome once git has finished; whether it has, so needs drawing.
+    pub(crate) fn poll_push(&mut self) -> bool {
+        let Some(pending) = &self.push.pending else {
+            return false;
+        };
+        let outcome = match pending.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Disconnected) => Err(PUSH_STOPPED.to_owned()),
+        };
+        self.show_push(outcome);
+        true
+    }
+
+    /// Shows the pending push's outcome, waiting for it.
+    #[cfg(test)]
+    pub(crate) fn settle_push(&mut self) {
+        if let Some(pending) = &self.push.pending {
+            let outcome = pending
+                .recv()
+                .unwrap_or_else(|_| Err(PUSH_STOPPED.to_owned()));
+            self.show_push(outcome);
+        }
+    }
+
+    /// A push refreshes the log, whose remote-tracking refs moved; a rejection shows why and asks whether to force.
+    fn show_push(&mut self, outcome: Result<(String, PushOutcome), String>) {
+        self.push.pending = None;
+        match outcome {
+            Ok((_, PushOutcome::Pushed)) => self.refresh(),
+            Ok((branch, PushOutcome::Rejected(output))) => {
+                self.show_refusal(Action::Push, output);
+                self.push.asking_force = Some(branch);
+            }
+            Ok((_, PushOutcome::Refused(output))) => self.show_refusal(Action::Push, output),
             Err(message) => self.message = Some(message),
         }
     }
@@ -1137,10 +1276,24 @@ impl App {
         }
     }
 
-    /// Tab order: Files list, log, terminal.
+    /// Tab order: Files list, log, terminal; the terminal only while shown.
     fn cycle_pane(&mut self, cycle: Cycle) {
+        let (pane, focus) = match self.next_pane(cycle, self.pane, self.focus) {
+            (Pane::Terminal(_), focus) if !self.terminal_shown => {
+                self.next_pane(cycle, Pane::Terminal(Keys::Gunt), focus)
+            }
+            next => next,
+        };
+        self.pane = pane;
+        if focus != self.focus {
+            self.focus = focus;
+            self.reload_diff();
+        }
+    }
+
+    fn next_pane(&self, cycle: Cycle, pane: Pane, focus: Focus) -> (Pane, Focus) {
         let open = self.log.files.is_some();
-        let (pane, focus) = match (cycle, self.pane, self.focus) {
+        match (cycle, pane, focus) {
             // The Files list is hidden behind an open commit's files, so the ring skips it.
             (_, Pane::Terminal(_), _) if open => (Pane::Files, Focus::Log),
             _ if open => (Pane::Terminal(Keys::Gunt), Focus::Log),
@@ -1150,11 +1303,19 @@ impl App {
             (Cycle::Previous, Pane::Terminal(_), _) => (Pane::Files, Focus::Log),
             (Cycle::Previous, _, Focus::Log) => (Pane::Files, Focus::Files),
             (Cycle::Previous, _, Focus::Files) => (Pane::Terminal(Keys::Gunt), Focus::Files),
-        };
-        self.pane = pane;
-        if focus != self.focus {
-            self.focus = focus;
-            self.reload_diff();
+        }
+    }
+
+    /// Shows the terminal with the keys in its shell, or hides it, giving the keys to the list it was over.
+    fn toggle_terminal(&mut self) {
+        self.terminal_shown = !self.terminal_shown;
+        match (self.terminal_shown, self.pane) {
+            (true, _) => {
+                self.pane = Pane::Terminal(Keys::Gunt);
+                self.type_in_shell();
+            }
+            (false, Pane::Terminal(_)) => self.pane = Pane::Files,
+            (false, _) => {}
         }
     }
 
@@ -1379,7 +1540,7 @@ impl App {
         };
         // Note: the cursor moves by lines, the view by rows; they differ only by a no-newline marker row.
         if let Pane::Diff(Select::Lines { .. }) = self.pane
-            && self.commit_prompt.refusal.is_none()
+            && self.refusal.is_none()
         {
             self.move_line(match scroll {
                 Scroll::Down => half.cast_signed(),
@@ -1634,16 +1795,17 @@ mod tests {
             diff::LineKind,
             log::{PAGE, RefKind},
         },
-        test_support::{TempDir, TempRepo},
+        test_support::{Remote, TempDir, TempRepo},
         trace::Trace,
     };
 
     /// Presses `code`, then shows any diff it asked for, as the event loop does within a frame, and the outcome of
-    /// any commit it started.
+    /// any commit or push it started.
     fn press(app: &mut App, code: KeyCode) -> Flow {
         let flow = app.handle(KeyEvent::from(code));
         let flow = app.settle_quit(flow);
         app.settle_commit();
+        app.settle_push();
         app.settle_refresh();
         app.settle_diff();
         flow
@@ -1666,10 +1828,11 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_files_log_terminal_and_backtab_reverses() {
+    fn tab_cycles_files_log_and_a_shown_terminal_and_backtab_reverses() {
         let repo = TempRepo::new();
         repo.write("f.txt", "x\n");
         let mut app = repo.app();
+        app.terminal_shown = true;
         let mut visit = |code| {
             press(&mut app, code);
             (app.pane, app.focus)
@@ -1690,11 +1853,53 @@ mod tests {
     }
 
     #[test]
+    fn while_the_terminal_is_hidden_tab_and_backtab_skip_it() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        let mut visit = |code| {
+            press(&mut app, code);
+            (app.pane, app.focus)
+        };
+
+        let forward = [KeyCode::Tab; 2].map(&mut visit);
+        let back = [KeyCode::BackTab; 2].map(&mut visit);
+
+        let files = (Pane::Files, Focus::Files);
+        let log = (Pane::Files, Focus::Log);
+        assert_eq!((forward, back), ([log, files], [log, files]));
+    }
+
+    #[test]
+    fn t_shows_the_terminal_with_the_keys_in_the_shell_and_t_hides_it_again() {
+        let repo = TempRepo::new();
+        let mut app = repo.app();
+        let at_start = app.terminal_shown;
+
+        press(&mut app, KeyCode::Char('t'));
+        let shown = (app.terminal_shown, app.pane);
+        let start = Instant::now();
+        app.handle_at(ESC, start);
+        app.handle_at(ESC, start);
+        press(&mut app, KeyCode::Char('t'));
+
+        assert_eq!(
+            (at_start, shown, (app.terminal_shown, app.pane)),
+            (
+                false,
+                (true, Pane::Terminal(Keys::Shell)),
+                (false, Pane::Files)
+            )
+        );
+    }
+
+    #[test]
     fn while_a_commit_is_open_tab_and_backtab_go_between_its_files_and_the_terminal() {
         let repo = TempRepo::new();
         repo.write("f.txt", "x\n");
         repo.commit_all();
         let mut app = repo.app();
+        app.terminal_shown = true;
         app.focus = Focus::Log;
         press(&mut app, KeyCode::Enter);
         let mut visit = |code| {
@@ -2155,6 +2360,7 @@ mod tests {
         repo.write("a.txt", "a\n");
         repo.write("g.txt", "g\n");
         let mut app = repo.app();
+        app.terminal_shown = true;
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::BackTab);
 
@@ -2173,6 +2379,7 @@ mod tests {
         repo.write("a.txt", "a\n");
         repo.write("g.txt", "g\n");
         let mut app = repo.app();
+        app.terminal_shown = true;
         press(&mut app, KeyCode::BackTab);
 
         press(&mut app, KeyCode::Char('j'));
@@ -2187,8 +2394,7 @@ mod tests {
 
     /// Focuses the terminal and hands it the keys, returning when.
     fn type_in_terminal(app: &mut App) -> Instant {
-        press(app, KeyCode::BackTab);
-        press(app, KeyCode::Enter);
+        press(app, KeyCode::Char('t'));
         assert_eq!(app.pane, Pane::Terminal(Keys::Shell));
         Instant::now()
     }
@@ -2221,7 +2427,7 @@ mod tests {
         });
 
         assert!(
-            written.contains(&format!(r#""key":"{}""#, KeyCode::Enter)),
+            written.contains(&format!(r#""key":"{}""#, KeyCode::Char('t'))),
             "{written}"
         );
         assert!(!written.contains(r#""key":"%""#), "{written}");
@@ -2280,6 +2486,7 @@ mod tests {
     fn ctrl_c_on_the_focused_terminal_enters_input_mode_and_reaches_the_shell() {
         let repo = TempRepo::new();
         let mut app = repo.app();
+        app.terminal_shown = true;
         press(&mut app, KeyCode::BackTab);
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
 
@@ -2420,6 +2627,7 @@ mod tests {
         let mut app = repo.app();
         app.shell_command = CommandBuilder::new("/nonexistent/gunt-shell");
         app.shell = Err("earlier failure".into());
+        app.terminal_shown = true;
         press(&mut app, KeyCode::BackTab);
 
         press(&mut app, KeyCode::Enter);
@@ -2436,6 +2644,7 @@ mod tests {
     fn refreshing_with_nothing_changed_keeps_the_terminal_focused() {
         let repo = TempRepo::new();
         let mut app = repo.app();
+        app.terminal_shown = true;
         press(&mut app, KeyCode::BackTab);
 
         press(&mut app, KeyCode::Char('r'));
@@ -3305,19 +3514,16 @@ mod tests {
         type_text(&mut app, "Nothing staged");
         press(&mut app, KeyCode::Enter);
 
-        let Some(refusal) = app.commit_prompt.refusal.clone() else {
+        let Some(refusal) = app.refusal.as_ref().map(|refusal| refusal.output.clone()) else {
             panic!("no refusal shown");
         };
         assert!(refusal.contains("no changes added to commit"), "{refusal}");
         app.handle(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
-        assert!(
-            app.commit_prompt.refusal.is_some(),
-            "scrolling hid the refusal"
-        );
+        assert!(app.refusal.is_some(), "scrolling hid the refusal");
         press(&mut app, KeyCode::Char('c'));
         assert_eq!(
             (
-                app.commit_prompt.refusal.is_none(),
+                app.refusal.is_none(),
                 app.commit_prompt.open,
                 app.commit_prompt.draft.as_str()
             ),
@@ -3355,15 +3561,10 @@ mod tests {
         let repo = TempRepo::new();
         repo.write("f.txt", "1\n");
         repo.git(["add", "f.txt"]);
-        repo.git(["config", "core.hooksPath", ".git/hooks"]);
-        let hook = repo.path().join(".git/hooks/pre-commit");
-        repo.write(
-            &hook,
+        repo.hook(
+            "pre-commit",
             "#!/bin/sh\nwhile [ ! -e .git/go ]; do sleep 0.01; done\n",
         );
-        let executable =
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
-        std::fs::set_permissions(&hook, executable).unwrap();
         let mut app = repo.app();
         press(&mut app, KeyCode::Char('c'));
         type_text(&mut app, "Slow hook");
@@ -3380,23 +3581,245 @@ mod tests {
         );
     }
 
+    fn top_refs(app: &App) -> Vec<(RefKind, String)> {
+        app.log
+            .history
+            .as_ref()
+            .ok()
+            .and_then(|history| history.commits().first())
+            .map(|commit| {
+                commit
+                    .refs
+                    .iter()
+                    .map(|label| (label.kind, label.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A repository whose `origin` has its one commit, since amended locally, so a push is rejected for want of
+    /// force.
+    fn amended_after_pushing() -> (TempRepo, Remote) {
+        let repo = TempRepo::new();
+        let remote = Remote::new(&repo);
+        remote.add_to(&repo, "origin");
+        repo.commit_all();
+        repo.git(["push", "-q", "-u", "origin", "HEAD"]);
+        repo.git(["commit", "-q", "--amend", "--allow-empty", "-m", "amended"]);
+        (repo, remote)
+    }
+
+    #[test]
+    fn capital_p_pushes_the_branch_and_the_log_shows_the_remote_at_it() {
+        let repo = TempRepo::new();
+        let origin = Remote::new(&repo);
+        origin.add_to(&repo, "origin");
+        repo.commit_all();
+        let mut app = repo.app();
+
+        press(&mut app, KeyCode::Char('P'));
+
+        assert_eq!(
+            (top_refs(&app), app.refusal.is_none()),
+            (
+                vec![
+                    (RefKind::Head, "master".to_owned()),
+                    (RefKind::Remote, "origin/master".to_owned())
+                ],
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn a_rejected_push_shows_why_and_asks_and_y_forces_it_with_lease() {
+        let (repo, remote) = amended_after_pushing();
+        let mut app = repo.app();
+
+        press(&mut app, KeyCode::Char('P'));
+        let asked = (
+            app.refusal.as_ref().map(|refusal| refusal.of),
+            app.push.asking_force.clone(),
+        );
+        app.handle(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let asking_after_scroll = app.push.asking_force.is_some();
+        press(&mut app, KeyCode::Char('y'));
+
+        assert_eq!(
+            (
+                asked,
+                asking_after_scroll,
+                remote.head_of(&repo, "master") == repo.git(["rev-parse", "HEAD"]),
+                app.push.asking_force.is_some(),
+                app.refusal.is_none()
+            ),
+            (
+                (Some(Action::Push), Some("master".to_owned())),
+                true,
+                true,
+                false,
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn any_other_key_declines_a_forced_push_and_does_nothing_else() {
+        let (repo, remote) = amended_after_pushing();
+        let pushed = remote.head_of(&repo, "master");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Char('P'));
+
+        let flow = press(&mut app, KeyCode::Char('q'));
+
+        assert_eq!(
+            (
+                flow,
+                remote.head_of(&repo, "master") == pushed,
+                app.push.asking_force.is_some(),
+                app.refusal.is_none()
+            ),
+            (Flow::Continue, true, false, true)
+        );
+    }
+
+    #[test]
+    fn a_refused_push_shows_what_git_said_without_offering_force() {
+        let repo = TempRepo::new();
+        let origin = Remote::new(&repo);
+        origin.add_to(&repo, "origin");
+        repo.commit_all();
+        repo.hook("pre-push", "#!/bin/sh\necho not on fridays\nexit 1\n");
+        let mut app = repo.app();
+
+        press(&mut app, KeyCode::Char('P'));
+
+        let Some(refusal) = app.refusal.as_ref() else {
+            panic!("no refusal shown");
+        };
+        assert!(
+            refusal.output.contains("not on fridays"),
+            "{}",
+            refusal.output
+        );
+        assert_eq!(
+            (refusal.of, app.push.asking_force.is_some()),
+            (Action::Push, false)
+        );
+    }
+
+    #[test]
+    fn capital_p_on_a_detached_head_says_there_is_no_branch_to_push() {
+        let repo = TempRepo::new();
+        let origin = Remote::new(&repo);
+        origin.add_to(&repo, "origin");
+        repo.commit_all();
+        repo.git(["checkout", "-q", "--detach"]);
+        let mut app = repo.app();
+
+        press(&mut app, KeyCode::Char('P'));
+
+        let message = app.message.clone().unwrap_or_default();
+        assert!(message.contains("detached"), "{message}");
+    }
+
+    #[test]
+    fn y_forces_the_branch_that_was_rejected_though_head_has_moved_to_another() {
+        let (repo, remote) = amended_after_pushing();
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Char('P'));
+        let amended = repo.git(["rev-parse", "master"]);
+        repo.git(["checkout", "-q", "-b", "other"]);
+
+        press(&mut app, KeyCode::Char('y'));
+
+        assert_eq!(
+            (
+                remote.head_of(&repo, "master") == amended,
+                repo.git(["ls-remote", "--heads", remote.path(), "other"])
+            ),
+            (true, Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_commit_refused_while_asking_to_force_a_push_ends_the_question() {
+        let (repo, _remote) = amended_after_pushing();
+        repo.write("f.txt", "1\n");
+        repo.git(["add", "f.txt"]);
+        repo.hook(
+            "pre-commit",
+            "#!/bin/sh\nwhile [ ! -e .git/go ]; do sleep 0.01; done\necho lint failed\nexit 1\n",
+        );
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Char('c'));
+        type_text(&mut app, "Slow hook");
+        app.handle(KeyEvent::from(KeyCode::Enter));
+        app.handle(KeyEvent::from(KeyCode::Char('P')));
+        app.settle_push();
+        let asked = app.push.asking_force.is_some();
+
+        repo.write(repo.path().join(".git/go"), "");
+        app.settle_commit();
+
+        assert_eq!(
+            (
+                asked,
+                app.refusal.as_ref().map(|refusal| refusal.of),
+                app.push.asking_force
+            ),
+            (true, Some(Action::Commit), None)
+        );
+    }
+
+    #[test]
+    fn q_while_a_push_runs_says_so_and_does_not_quit() {
+        let repo = TempRepo::new();
+        let origin = Remote::new(&repo);
+        origin.add_to(&repo, "origin");
+        repo.commit_all();
+        repo.hook(
+            "pre-push",
+            "#!/bin/sh\nwhile [ ! -e .git/go ]; do sleep 0.01; done\n",
+        );
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Char('P')));
+
+        let flow = app.handle(KeyEvent::from(KeyCode::Char('q')));
+        let message = app.message.clone();
+        let again = app.handle(KeyEvent::from(KeyCode::Char('P')));
+        let message_again = app.message.clone();
+        repo.write(repo.path().join(".git/go"), "");
+        app.settle_push();
+
+        assert_eq!(
+            (flow, message.as_deref(), again, message_again.as_deref()),
+            (
+                Flow::Continue,
+                Some(PUSH_RUNNING),
+                Flow::Continue,
+                Some("a push is already running")
+            )
+        );
+    }
+
     #[test]
     fn ctrl_d_in_the_terminal_pane_scrolls_a_shown_refusal() {
         let repo = TempRepo::new();
         repo.write("f.txt", "1\n");
         let mut app = repo.app();
+        app.terminal_shown = true;
         app.handle(KeyEvent::from(KeyCode::BackTab));
-        app.commit_prompt.refusal = Some("failed\n".repeat(20));
+        app.refusal = Some(Refusal {
+            of: Action::Commit,
+            output: "failed\n".repeat(20),
+        });
         (app.diff_rows, app.diff_height) = (20, 4);
 
         app.handle(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
 
         assert_eq!(
-            (
-                app.pane,
-                app.commit_prompt.refusal.is_some(),
-                app.diff_scroll
-            ),
+            (app.pane, app.refusal.is_some(), app.diff_scroll),
             (Pane::Terminal(Keys::Gunt), true, 2)
         );
     }

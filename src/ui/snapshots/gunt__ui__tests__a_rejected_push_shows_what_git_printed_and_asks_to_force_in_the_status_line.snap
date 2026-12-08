@@ -1,0 +1,16 @@
+---
+source: src/ui/mod.rs
+expression: terminal.backend()
+---
+"┏ Files (1) ━━━━━━━┓┌ Push refused ────────────────────────────────────────────────────────────────┐"
+"┃> ?? f.txt        ┃│!       refs/heads/master:refs/heads/master     [rejected] (non-fast-forward) │"
+"┃                  ┃│                                                                              │"
+"┃                  ┃│                                                                              │"
+"┃                  ┃│                                                                              │"
+"┃                  ┃│                                                                              │"
+"┗━━━━━━━━━━━━━━━━━━┛│                                                                              │"
+"┌ Log ─────────────┐│                                                                              │"
+"│  no commits yet  ││                                                                              │"
+"│                  ││                                                                              │"
+"└──────────────────┘└──────────────────────────────────────────────────────────────────────────────┘"
+"push rejected as not a fast-forward - force it with lease? y/n                                      "

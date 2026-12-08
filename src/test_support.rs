@@ -105,6 +105,14 @@ impl TempRepo {
         self.git(["commit", "-q", "--allow-empty", "-m", "test"]);
     }
 
+    /// Installs `script` as the hook `name`, ahead of any global `core.hooksPath`.
+    pub fn hook(&self, name: &str, script: &str) {
+        self.git(["config", "core.hooksPath", ".git/hooks"]);
+        let hook = self.path().join(".git/hooks").join(name);
+        self.write(&hook, script);
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// Leaves `path` in a both-modified merge conflict. Expects a repository with no changes.
     pub fn conflict(&self, path: &str) {
         self.write(path, "base\n");
@@ -207,6 +215,36 @@ impl TempRepo {
             fast_import.wait().unwrap().success(),
             "git fast-import failed"
         );
+    }
+}
+
+/// A bare repository, for a work tree to push to.
+pub struct Remote {
+    dir: TempDir,
+}
+
+impl Remote {
+    pub fn new(repo: &TempRepo) -> Self {
+        let dir = TempDir::new();
+        repo.git(["init", "-q", "--bare", dir.path().to_str().unwrap()]);
+        Self { dir }
+    }
+
+    pub fn path(&self) -> &str {
+        self.dir.path().to_str().unwrap()
+    }
+
+    pub fn add_to(&self, repo: &TempRepo, name: &str) {
+        repo.git(["remote", "add", name, self.path()]);
+    }
+
+    pub fn head_of(&self, repo: &TempRepo, branch: &str) -> Vec<u8> {
+        repo.git([
+            "--git-dir",
+            self.path(),
+            "rev-parse",
+            &format!("refs/heads/{branch}"),
+        ])
     }
 }
 

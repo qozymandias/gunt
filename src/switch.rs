@@ -600,6 +600,7 @@ mod tests {
         let repo = TempRepo::new();
         repo.write("d/f.txt", "f\n");
         let mut app = repo.app();
+        app.terminal_shown = true;
 
         let from_list = (press(&mut app, KeyCode::Char('e')), app.message.clone());
         press(&mut app, KeyCode::BackTab);

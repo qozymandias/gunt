@@ -8,7 +8,4 @@ expression: terminal.backend()
 "┗━━━━━━┛│+9                            │"
 "┌ Log ─┐│+10                           │"
 "└──────┘└──────────────────────────────┘"
-"┌ terminal ────────────────────────────┐"
-"│                                      │"
-"└──────────────────────────────────────┘"
-"j/k move  ^j/^k page  enter hunks/fold  "
+"j/k move  enter hunks/fold  e edit  spac"
