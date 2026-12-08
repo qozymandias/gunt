@@ -1,5 +1,6 @@
 //! Rendering. Widgets read `App` and record the sizes key handling needs; they never run git.
 
+mod commit_prompt;
 mod diff_view;
 mod log_view;
 mod lsp_view;
@@ -37,11 +38,11 @@ impl Outline {
 }
 
 impl App {
-    /// `outline` for a pane, which is `Unfocused` whatever its focus while the quit prompt has the keys.
+    /// `outline` for a pane, which is `Unfocused` whatever its focus while a prompt has the keys.
     fn outline(&self, outline: Outline) -> Outline {
-        match self.quit_prompt {
-            Some(_) => Outline::Unfocused,
-            None => outline,
+        match self.quit_prompt.is_some() || self.commit_prompt.open {
+            true => Outline::Unfocused,
+            false => outline,
         }
     }
 }
@@ -50,24 +51,24 @@ impl App {
     fn hints(&self) -> &'static str {
         match (self.pane, self.focus) {
             (Pane::Files, Focus::Files) => {
-                "j/k move  ^j/^k half page  enter hunks/fold  e edit  space stage  ` tree  tab pane  ^d/^u scroll  \
-                 r refresh  q quit"
+                "j/k move  ^j/^k page  enter hunks/fold  e edit  space stage  c commit  ` tree  tab pane  \
+                 ^d/^u scroll  r refresh  q quit"
             }
             (Pane::Files, Focus::Log) if self.log.files.is_some() => {
-                "j/k move  ^j/^k half page  enter hunks/fold  e edit  ` tree  esc log  tab pane  ^d/^u scroll  \
-                 r refresh  q quit"
+                "j/k move  ^j/^k page  enter hunks/fold  e edit  ` tree  esc log  c commit  tab pane  \
+                 ^d/^u scroll  r refresh  q quit"
             }
             (Pane::Files, Focus::Log) => {
-                "j/k move  ^j/^k half page  enter files  tab pane  r refresh  q quit"
+                "j/k move  ^j/^k page  enter files  c commit  tab pane  r refresh  q quit"
             }
             (Pane::Diff(Select::Hunks), _) => {
-                "j/k hunk  v lines  space stage  e edit  esc files  ^d/^u scroll  r refresh  q quit"
+                "j/k hunk  v lines  space stage  c commit  e edit  esc files  ^d/^u scroll  r refresh  q quit"
             }
             (Pane::Diff(Select::Lines { .. }), _) => {
-                "j/k line  v anchor  space stage  esc hunks  e edit  ^d/^u scroll  r refresh  q quit"
+                "j/k line  v anchor  space stage  c commit  esc hunks  e edit  ^d/^u scroll  r refresh  q quit"
             }
             (Pane::Terminal(Keys::Gunt), _) => {
-                "enter type  ^d/^u scroll  e edit  tab pane  r refresh  q quit"
+                "enter type  ^d/^u scroll  e edit  c commit  tab pane  r refresh  q quit"
             }
             (Pane::Terminal(Keys::Shell | Keys::ShellHoldingEsc(_)), _) => {
                 "TERMINAL - Esc Esc to leave"
@@ -105,6 +106,12 @@ impl App {
                 let message = message.lines().collect::<Vec<_>>().join(" ");
                 Line::styled(sanitise(message.as_bytes()), Style::new().red())
             }
+            None if self.commit_prompt.is_pending() => {
+                Line::styled("committing...", Style::new().dark_gray())
+            }
+            None if self.refresh_load.is_noticed() => {
+                Line::styled("refreshing...", Style::new().dark_gray())
+            }
             None => Line::styled(self.hints(), Style::new().dark_gray()),
         };
         let lsp = self.lsp_line();
@@ -138,6 +145,7 @@ impl App {
         frame.render_widget(status, status_area);
         frame.render_widget(lsp, lsp_area);
         self.render_quit_prompt(frame, main);
+        self.render_commit_prompt(frame, main);
     }
 }
 
@@ -765,6 +773,7 @@ mod tests {
         let mut app = repo.app();
         std::fs::remove_dir_all(repo.path().join(".git")).unwrap();
         app.handle(KeyEvent::from(KeyCode::Char('r')));
+        app.settle_refresh();
 
         insta::assert_snapshot!(draw(&mut app, 72, 17).backend());
     }
@@ -1138,6 +1147,66 @@ mod tests {
         });
 
         insta::assert_snapshot!(draw(&mut app, 72, 17).backend());
+    }
+
+    #[test]
+    fn the_commit_prompt_shows_the_message_over_unfocused_panes_with_the_cursor_after_it() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::Char('c')));
+        "Add f".chars().for_each(|ch| {
+            app.handle(KeyEvent::from(KeyCode::Char(ch)));
+        });
+
+        let mut terminal = draw(&mut app, 72, 17);
+
+        terminal.backend_mut().assert_cursor_position((9, 4));
+        insta::assert_snapshot!(terminal.backend());
+    }
+
+    #[test]
+    fn a_long_commit_message_shows_its_end_where_the_cursor_is() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        app.commit_prompt.open = true;
+        app.commit_prompt.draft = "word ".repeat(20) + "end";
+
+        let mut terminal = draw(&mut app, 40, 17);
+
+        let row = (0..40)
+            .map(|x| terminal.backend().buffer()[(x, 4)].symbol().to_owned())
+            .collect::<String>();
+        assert!(row.contains("word word end"), "{row}");
+        terminal.backend_mut().assert_cursor_position((36, 4));
+    }
+
+    #[test]
+    fn a_refused_commit_shows_what_git_printed_in_the_diff_pane() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        app.commit_prompt.refusal = Some("lint failed:\n\tsrc/main.rs: unused import\n".to_owned());
+
+        insta::assert_snapshot!(draw(&mut app, 72, 12).backend());
+    }
+
+    #[test]
+    fn a_refused_line_wider_than_the_diff_pane_wraps_onto_the_next_row() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app();
+        app.commit_prompt.refusal = Some(format!("lint: {}END\n", "x".repeat(80)));
+
+        let terminal = draw(&mut app, 72, 12);
+
+        let screen = (0..12)
+            .flat_map(|y| (0..72).map(move |x| (x, y)))
+            .map(|(x, y)| terminal.backend().buffer()[(x, y)].symbol().to_owned())
+            .collect::<String>();
+        assert!(screen.contains("xEND"), "{screen}");
+        assert_eq!(app.diff_rows, 2);
     }
 
     #[test]

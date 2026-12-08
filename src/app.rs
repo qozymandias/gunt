@@ -4,6 +4,8 @@ use std::{
     collections::HashSet,
     ops::RangeInclusive,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -15,11 +17,13 @@ use ratatui::{
     widgets::ListState,
 };
 use rootcause::prelude::*;
+use tracing::{Dispatch, dispatcher};
 
 use crate::{
     diff_load::{DiffJob, DiffLoader},
     git::{
         IndexWrite, Repo,
+        commit::CommitOutcome,
         diff::{DiffLine, FileDiff, Hunk, LineKind, Side},
         log::{Changes, Commit, History},
         patch::Selection,
@@ -27,6 +31,8 @@ use crate::{
     },
     nvim::{Edit, LspClient, Server},
     paint::{Paint, PaintLoader, Snapshots},
+    refresh_load::{LogJob, LogRefresh, RefreshJob, RefreshLoader, Refreshed},
+    switch::Landing,
     terminal::Shell,
     tree::{Key, Node, Row, View},
 };
@@ -36,6 +42,9 @@ const FRAME: Duration = Duration::from_millis(16);
 
 /// How soon a second Esc must follow the first to leave input mode, and so how long a single Esc is held back.
 const ESC_PAIR: Duration = Duration::from_millis(300);
+
+const COMMIT_STOPPED: &str = "the commit thread stopped without saying how git commit went";
+const COMMIT_RUNNING: &str = "a commit is running - quit once it finishes";
 
 pub struct App {
     pub(crate) repo: Repo,
@@ -54,6 +63,7 @@ pub struct App {
     /// What the diff pane shows: the last diff read, which a pending one replaces once read.
     pub(crate) diff: Diff,
     pub(crate) diff_load: DiffLoader,
+    pub(crate) refresh_load: RefreshLoader,
     /// The syntax highlighting of `diff`, once nvim has given it.
     pub(crate) paint: Option<Paint>,
     pub(crate) paint_load: PaintLoader,
@@ -65,6 +75,8 @@ pub struct App {
     pub(crate) message: Option<String>,
     /// Open while asking what to do with nvim's unsaved buffers before quitting.
     pub(crate) quit_prompt: Option<QuitPrompt>,
+    pub(crate) commit_prompt: CommitPrompt,
+    pub(crate) landing: Option<Landing>,
     /// The terminal pane's shell, or why it is not running.
     pub(crate) shell: Result<Shell, String>,
     /// What Enter runs to restart the shell.
@@ -80,6 +92,24 @@ pub(crate) struct QuitPrompt {
     pub(crate) buffers: Vec<PathBuf>,
     /// Why the last write, or the check for unsaved buffers, failed.
     pub(crate) error: Option<String>,
+}
+
+/// The commit message being written, and the commit it started.
+#[derive(Default)]
+pub(crate) struct CommitPrompt {
+    /// Whether the prompt has the keys.
+    pub(crate) open: bool,
+    /// Kept when the prompt closes or git refuses the commit; cleared once committed.
+    pub(crate) draft: String,
+    /// What git printed when it last refused, shown in the diff pane until the next key that is not a scroll.
+    pub(crate) refusal: Option<String>,
+    pending: Option<Receiver<Result<CommitOutcome, String>>>,
+}
+
+impl CommitPrompt {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
 }
 
 /// One of the lists in the left column.
@@ -438,6 +468,7 @@ impl App {
     ) -> rootcause::Result<Self> {
         let status = repo.status()?;
         let diff_load = DiffLoader::spawn(repo.clone())?;
+        let refresh_load = RefreshLoader::spawn(repo.clone())?;
         let paint_load = PaintLoader::spawn(repo.clone())?;
         // The first draw resizes the shell to the pane.
         let shell_size = Size::new(80, 24);
@@ -458,6 +489,7 @@ impl App {
             },
             diff: Diff::empty(),
             diff_load,
+            refresh_load,
             paint: None,
             paint_load,
             diff_scroll: 0,
@@ -465,13 +497,16 @@ impl App {
             diff_rows: 0,
             message: None,
             quit_prompt: None,
+            commit_prompt: CommitPrompt::default(),
+            landing: None,
             shell: Self::spawn_shell(&shell_command, shell_size),
             shell_command,
             shell_size,
             lsp: Ok(Vec::new()),
         };
         app.apply_status(status);
-        app.refresh_log();
+        let log = app.log_job().run(&app.repo);
+        app.apply_log(log);
         app.load_diff();
         Ok(app)
     }
@@ -499,11 +534,15 @@ impl App {
                 let exited = self.tick(Instant::now());
                 let diff = self.poll_diff();
                 let paint = self.poll_paint();
+                let commit = self.poll_commit();
+                let refresh = self.poll_refresh();
                 let warm = self.warm_lsp();
                 let lsp = self.update_lsp();
                 if exited
                     || diff
                     || paint
+                    || commit
+                    || refresh
                     || warm
                     || lsp
                     || self.shell.as_ref().is_ok_and(Shell::take_output)
@@ -525,6 +564,8 @@ impl App {
             }
             // Note: while keys arrive faster than a frame the idle branch never runs, so a diff read meanwhile is
             // taken here.
+            self.poll_commit();
+            self.poll_refresh();
             self.poll_diff();
             self.poll_paint();
             self.draw(terminal)?;
@@ -546,8 +587,13 @@ impl App {
     #[tracing::instrument(skip_all, fields(key = tracing::field::Empty))]
     pub(crate) fn handle_at(&mut self, key: KeyEvent, now: Instant) -> Flow {
         self.message = None;
+        self.landing = None;
         if self.quit_prompt.is_some() {
             return self.answer_quit_prompt(key);
+        }
+        if self.commit_prompt.open {
+            self.type_commit_message(key);
+            return Flow::Continue;
         }
         if self.pane.is_typing() {
             self.type_key(key, now);
@@ -556,6 +602,11 @@ impl App {
         // Recorded only here, as a key bound for the shell may be part of a password.
         tracing::Span::current().record("key", tracing::field::display(key.code));
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if !(ctrl && matches!(key.code, KeyCode::Char('d' | 'u')))
+            && self.commit_prompt.refusal.take().is_some()
+        {
+            self.diff_scroll = 0;
+        }
         match (self.pane, key.code) {
             (Pane::Terminal(_), KeyCode::Char('c')) if ctrl => {
                 self.type_in_shell();
@@ -563,8 +614,17 @@ impl App {
             }
             // Note: a stray Ctrl-c (meant for a shell) must not quit; this arm also keeps it off any `c` binding.
             (_, KeyCode::Char('c')) if ctrl => {}
-            (Pane::Terminal(_), KeyCode::Char('d')) if ctrl => self.scroll_shell(Scroll::Down),
-            (Pane::Terminal(_), KeyCode::Char('u')) if ctrl => self.scroll_shell(Scroll::Up),
+            (_, KeyCode::Char('c')) => self.open_commit_prompt(),
+            (Pane::Terminal(_), KeyCode::Char('d'))
+                if ctrl && self.commit_prompt.refusal.is_none() =>
+            {
+                self.scroll_shell(Scroll::Down);
+            }
+            (Pane::Terminal(_), KeyCode::Char('u'))
+                if ctrl && self.commit_prompt.refusal.is_none() =>
+            {
+                self.scroll_shell(Scroll::Up);
+            }
             (_, KeyCode::Char('d')) if ctrl => self.scroll_diff(Scroll::Down),
             (_, KeyCode::Char('u')) if ctrl => self.scroll_diff(Scroll::Up),
             (Pane::Files, KeyCode::Char('j')) if ctrl => {
@@ -572,6 +632,11 @@ impl App {
             }
             (Pane::Files, KeyCode::Char('k')) if ctrl => {
                 self.move_selection(-self.half_list().cast_signed());
+            }
+            // Note: quitting would close the pipe git and its hooks write to, so a hook that prints is killed by
+            // SIGPIPE.
+            (_, KeyCode::Char('q')) if self.commit_prompt.is_pending() => {
+                self.message = Some(COMMIT_RUNNING.to_owned());
             }
             (_, KeyCode::Char('q')) => return Flow::TryQuit(None),
             (_, KeyCode::Char('e')) => return self.edit(),
@@ -782,6 +847,102 @@ impl App {
                 Flow::Continue
             }
             _ => Flow::Continue,
+        }
+    }
+
+    fn open_commit_prompt(&mut self) {
+        match self.commit_prompt.pending {
+            Some(_) => self.message = Some("a commit is already running".to_owned()),
+            None => self.commit_prompt.open = true,
+        }
+    }
+
+    /// Edits the message, Enter commits it and Esc closes the prompt. Keys held with a modifier other than Shift
+    /// are dropped, so a Ctrl-c meant to cancel never lands in the message.
+    fn type_commit_message(&mut self, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return;
+        }
+        match key.code {
+            KeyCode::Char(ch) => self.commit_prompt.draft.push(ch),
+            KeyCode::Backspace => {
+                self.commit_prompt.draft.pop();
+            }
+            KeyCode::Esc => self.commit_prompt.open = false,
+            KeyCode::Enter => self.start_commit(),
+            _ => {}
+        }
+    }
+
+    /// Commits the index under the draft on a thread of its own, as hooks can take a while.
+    #[tracing::instrument(skip_all)]
+    fn start_commit(&mut self) {
+        self.commit_prompt.open = false;
+        let (reply, outcome) = mpsc::channel();
+        let repo = self.repo.clone();
+        let message = self.commit_prompt.draft.clone();
+        let trace = dispatcher::get_default(Dispatch::clone);
+        let spawned = thread::Builder::new()
+            .name("commit".to_owned())
+            .spawn(move || {
+                dispatcher::with_default(&trace, || {
+                    let outcome = repo
+                        .commit(&message)
+                        .map_err(|report| report.format_current_context().to_string());
+                    // Note: the send fails only once gunt has quit, when nothing waits for the outcome.
+                    let _ = reply.send(outcome);
+                });
+            });
+        match spawned {
+            Ok(_) => self.commit_prompt.pending = Some(outcome),
+            Err(error) => self.message = Some(format!("spawning git commit: {error}")),
+        }
+    }
+
+    /// Shows the pending commit's outcome once git has finished; whether it has, so needs drawing.
+    pub(crate) fn poll_commit(&mut self) -> bool {
+        let Some(pending) = &self.commit_prompt.pending else {
+            return false;
+        };
+        let outcome = match pending.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Disconnected) => Err(COMMIT_STOPPED.to_owned()),
+        };
+        self.show_commit(outcome);
+        true
+    }
+
+    /// Shows the pending commit's outcome, waiting for it.
+    #[cfg(test)]
+    pub(crate) fn settle_commit(&mut self) {
+        if let Some(pending) = &self.commit_prompt.pending {
+            let outcome = pending
+                .recv()
+                .unwrap_or_else(|_| Err(COMMIT_STOPPED.to_owned()));
+            self.show_commit(outcome);
+        }
+    }
+
+    /// Refreshes both lists, as hooks can change files even when they refuse. A commit clears the draft; a
+    /// refusal shows what git printed in the diff pane, from its top.
+    fn show_commit(&mut self, outcome: Result<CommitOutcome, String>) {
+        self.commit_prompt.pending = None;
+        match outcome {
+            Ok(outcome) => {
+                self.refresh();
+                match outcome {
+                    CommitOutcome::Made => self.commit_prompt.draft.clear(),
+                    CommitOutcome::Refused(output) => {
+                        self.commit_prompt.refusal = Some(output);
+                        self.diff_scroll = 0;
+                    }
+                }
+            }
+            Err(message) => self.message = Some(message),
         }
     }
 
@@ -1165,6 +1326,7 @@ impl App {
         let (Pane::Diff(before), hunk) = (self.pane, self.hunk) else {
             return;
         };
+        self.settle_refresh();
         let replaced = self.settle_diff();
         let Pane::Diff(select) = self.pane else {
             return;
@@ -1216,7 +1378,9 @@ impl App {
             Scroll::Up => self.diff_scroll.saturating_sub(half),
         };
         // Note: the cursor moves by lines, the view by rows; they differ only by a no-newline marker row.
-        if let Pane::Diff(Select::Lines { .. }) = self.pane {
+        if let Pane::Diff(Select::Lines { .. }) = self.pane
+            && self.commit_prompt.refusal.is_none()
+        {
             self.move_line(match scroll {
                 Scroll::Down => half.cast_signed(),
                 Scroll::Up => -half.cast_signed(),
@@ -1229,6 +1393,8 @@ impl App {
     /// failure is shown in the status line and leaves the list as it was.
     #[tracing::instrument(skip_all)]
     fn toggle_stage(&mut self) {
+        // Whether to stage or unstage is read off the status, which a pending refresh may change.
+        self.settle_refresh();
         let Some(row) = self.selected_row() else {
             return;
         };
@@ -1254,20 +1420,58 @@ impl App {
         }
     }
 
-    /// Re-reads status and the log, keeping each list on the same file or commit where it still exists. On a
-    /// status failure the last status stays on screen and the status line says why. Status saves what it
-    /// refreshed into the index, as these refreshes follow edits made outside gunt.
-    #[tracing::instrument(skip_all)]
+    /// Asks for status and the log to be re-read on the refresh worker; each list stays as it is until they are.
+    /// Status saves what it refreshed into the index, as these refreshes follow edits made outside gunt.
     pub(crate) fn refresh(&mut self) {
-        self.refresh_log();
-        self.refresh_status(IndexWrite::Save);
+        let log = self.log_job();
+        self.refresh_load.load(RefreshJob {
+            log: Some(log),
+            index: IndexWrite::Save,
+        });
     }
 
-    /// Re-reads status and the selected row's diff, keeping the same row selected where it still exists.
-    #[tracing::instrument(skip_all)]
+    /// Asks for status alone to be re-read on the refresh worker.
     fn refresh_status(&mut self, index: IndexWrite) {
+        self.refresh_load.load(RefreshJob { log: None, index });
+    }
+
+    /// The log as read, for a refresh to re-read.
+    fn log_job(&self) -> LogJob {
+        let history = self.log.history.as_ref().ok();
+        LogJob {
+            shown: history
+                .map(|history| (history.head().map(str::to_owned), history.refs().clone())),
+            pages: history.map_or(1, History::pages),
+            selected: self.selected_commit().map(|commit| commit.id.clone()),
+        }
+    }
+
+    /// Shows the pending refresh once read; whether it was, or has just run long enough to say so on screen, so
+    /// needs drawing.
+    pub(crate) fn poll_refresh(&mut self) -> bool {
+        match self.refresh_load.poll() {
+            Some(refreshed) => {
+                self.show_refresh(refreshed);
+                true
+            }
+            None => self.refresh_load.notice(Instant::now()),
+        }
+    }
+
+    /// Shows the pending refresh, waiting for it, for keys that act on what it reads.
+    pub(crate) fn settle_refresh(&mut self) {
+        if let Some(refreshed) = self.refresh_load.settle() {
+            self.show_refresh(refreshed);
+        }
+    }
+
+    /// Shows a refresh, keeping each list on the same file or commit where it still exists. On a status failure
+    /// the last status stays on screen and the status line says why.
+    #[tracing::instrument(skip_all)]
+    fn show_refresh(&mut self, refreshed: Refreshed) {
+        self.apply_log(refreshed.log);
         let before = self.selected_key();
-        match self.repo.status_with(index) {
+        match refreshed.status {
             Ok(status) => {
                 self.apply_status(status);
                 if self.focus == Focus::Files && self.selected_key() != before {
@@ -1276,37 +1480,38 @@ impl App {
                 }
                 self.load_diff();
             }
-            Err(report) => self.message = Some(report.format_current_context().to_string()),
+            Err(message) => self.message = Some(message),
         }
+        self.land_file();
     }
 
-    /// Re-reads the log from the current `HEAD`, as many pages as were read, and one more if the selected
-    /// commit is not among them. The selected commit stays selected, else the top one is. An unmoved `HEAD` and
-    /// unmoved refs keep the history already read.
-    #[tracing::instrument(skip_all)]
-    fn refresh_log(&mut self) {
-        let head = self.repo.head();
-        let refs = self.repo.refs();
-        if let (Ok(head), Ok(refs), Ok(history)) = (&head, &refs, &self.log.history)
-            && history.head() == head.as_deref()
-            && history.refs() == refs
-        {
-            return;
-        }
+    /// Shows a re-read log. The selected commit stays selected, else the top one is. A log read with fewer pages
+    /// than have been read since, or for another selected commit it lacks, is read again rather than shown, as
+    /// the commit selected now may be past the pages read.
+    fn apply_log(&mut self, log: LogRefresh) {
         let selected = self.selected_commit().map(|commit| commit.id.clone());
-        let pages = self.log.history.as_ref().map_or(1, History::pages);
-        let history = head.and_then(|head| History::read_at(&self.repo, head, refs?, pages));
-        let history = history.and_then(|mut history| {
-            if selected
+        match log {
+            LogRefresh::Unchanged => {}
+            LogRefresh::Read {
+                history,
+                pages,
+                selected: read_for,
+            } if self
+                .log
+                .history
                 .as_ref()
-                .is_some_and(|id| history.position(id).is_none())
+                .is_ok_and(|shown| shown.pages() > pages)
+                || selected.as_ref().is_some_and(|id| {
+                    read_for.as_ref() != Some(id) && history.position(id).is_none()
+                }) =>
             {
-                history.load_next_page(&self.repo)?;
+                let log = self.log_job();
+                self.refresh_load.load(RefreshJob {
+                    log: Some(log),
+                    index: IndexWrite::Skip,
+                });
             }
-            Ok(history)
-        });
-        match history {
-            Ok(history) => {
+            LogRefresh::Read { history, .. } => {
                 let index = selected.and_then(|id| history.position(&id)).unwrap_or(0);
                 self.log
                     .state
@@ -1319,10 +1524,10 @@ impl App {
                 if open.is_some_and(|id| history.position(id).is_none()) {
                     self.close_commit();
                 }
-                self.log.history = Ok(history);
+                self.log.history = Ok(*history);
             }
-            Err(report) => {
-                self.log.history = Err(report.format_current_context().to_string());
+            LogRefresh::Failed(message) => {
+                self.log.history = Err(message);
                 self.log.state.select(None);
                 self.close_commit();
             }
@@ -1409,6 +1614,7 @@ impl App {
                 false => Pane::Files,
             };
         }
+        self.land_hunk();
         replaced
     }
 }
@@ -1432,10 +1638,13 @@ mod tests {
         trace::Trace,
     };
 
-    /// Presses `code`, then shows any diff it asked for, as the event loop does within a frame.
+    /// Presses `code`, then shows any diff it asked for, as the event loop does within a frame, and the outcome of
+    /// any commit it started.
     fn press(app: &mut App, code: KeyCode) -> Flow {
         let flow = app.handle(KeyEvent::from(code));
         let flow = app.settle_quit(flow);
+        app.settle_commit();
+        app.settle_refresh();
         app.settle_diff();
         flow
     }
@@ -1512,6 +1721,48 @@ mod tests {
             .history
             .as_ref()
             .map_or(0, |history| history.commits().len())
+    }
+
+    #[test]
+    fn a_log_refresh_asked_for_before_reading_on_keeps_the_commit_selected_since() {
+        let repo = TempRepo::new();
+        repo.empty_commits(PAGE + 50);
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        app.log.height = 10;
+        repo.git(["commit", "-q", "--allow-empty", "-m", "new"]);
+
+        app.handle(KeyEvent::from(KeyCode::Char('r')));
+        (0..PAGE).for_each(|_| _ = app.handle(KeyEvent::from(KeyCode::Char('j'))));
+        let selected = app.selected_commit().map(|commit| commit.id.clone());
+        app.settle_refresh();
+        app.settle_refresh();
+
+        assert_eq!(
+            app.selected_commit().map(|commit| commit.id.clone()),
+            selected
+        );
+    }
+
+    #[test]
+    fn a_log_refresh_keeps_a_commit_selected_since_that_new_commits_pushed_past_the_pages_read() {
+        let repo = TempRepo::new();
+        repo.empty_commits(PAGE);
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        app.log.height = 10;
+        repo.git(["commit", "-q", "--allow-empty", "-m", "new"]);
+
+        app.handle(KeyEvent::from(KeyCode::Char('r')));
+        (0..PAGE).for_each(|_| _ = app.handle(KeyEvent::from(KeyCode::Char('j'))));
+        let selected = app.selected_commit().map(|commit| commit.id.clone());
+        app.settle_refresh();
+        app.settle_refresh();
+
+        assert_eq!(
+            app.selected_commit().map(|commit| commit.id.clone()),
+            selected
+        );
     }
 
     #[test]
@@ -2054,6 +2305,7 @@ mod tests {
 
         app.handle_at(ESC, start);
         app.handle_at(ESC, start + Duration::from_millis(299));
+        app.settle_refresh();
 
         assert_eq!(
             (app.pane, app.status.files.len()),
@@ -2704,6 +2956,60 @@ mod tests {
     }
 
     #[test]
+    fn refresh_leaves_both_lists_as_they_were_until_git_answers() {
+        let repo = TempRepo::new();
+        repo.write("a", "1\n");
+        let mut app = repo.app();
+        repo.commit_all();
+        repo.write("b", "1\n");
+
+        app.handle(KeyEvent::from(KeyCode::Char('r')));
+        let before = (selected_path(&app).map(Path::to_owned), commits_read(&app));
+        app.settle_refresh();
+
+        assert_eq!(
+            (
+                before,
+                (selected_path(&app).map(Path::to_owned), commits_read(&app))
+            ),
+            ((Some("a".into()), 0), (Some("b".into()), 1))
+        );
+    }
+
+    #[test]
+    fn space_waits_for_a_pending_refresh_and_toggles_the_file_as_it_now_is() {
+        let repo = TempRepo::new();
+        repo.write("a", "1\n");
+        let mut app = repo.app();
+        repo.git(["add", "a"]);
+
+        app.handle(KeyEvent::from(KeyCode::Char('r')));
+        press(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(repo.index(), "");
+    }
+
+    #[test]
+    fn space_in_the_diff_waits_for_a_pending_refresh_and_refuses_a_hunk_it_moved() {
+        let repo = TempRepo::new();
+        repo.write("a", "1\n");
+        repo.commit_all();
+        repo.write("a", "2\n");
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Enter);
+        repo.git(["add", "a"]);
+        let index = repo.index();
+
+        app.handle(KeyEvent::from(KeyCode::Char('r')));
+        press(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(
+            (app.message.as_deref(), repo.index()),
+            (Some("the diff changed; select again"), index)
+        );
+    }
+
+    #[test]
     fn refresh_keeps_the_selected_file_when_entries_above_it_go() {
         let repo = TempRepo::new();
         ["a", "b", "c"]
@@ -2943,6 +3249,156 @@ mod tests {
 
         assert_eq!((flow, app.quit_prompt.is_none()), (Flow::Continue, true));
         assert_eq!(app.server.modified_buffers().unwrap().len(), 1);
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        text.chars().for_each(|ch| {
+            press(app, KeyCode::Char(ch));
+        });
+    }
+
+    #[test]
+    fn c_then_a_message_then_enter_commits_the_staged_changes_and_refreshes_both_lists() {
+        let repo = TempRepo::new();
+        repo.write("staged.txt", "1\n");
+        repo.write("unstaged.txt", "1\n");
+        repo.commit_all();
+        repo.write("staged.txt", "2\n");
+        repo.write("unstaged.txt", "2\n");
+        repo.git(["add", "staged.txt"]);
+        let mut app = repo.app();
+
+        press(&mut app, KeyCode::Char('c'));
+        type_text(&mut app, "Tidy up");
+        press(&mut app, KeyCode::Enter);
+
+        let files = app
+            .status
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(files, [PathBuf::from("unstaged.txt")]);
+        let top = app
+            .log
+            .history
+            .as_ref()
+            .ok()
+            .and_then(|history| history.commits().first())
+            .map(|commit| commit.subject.as_str());
+        assert_eq!(top, Some("Tidy up"));
+        assert_eq!(
+            (app.commit_prompt.open, app.commit_prompt.draft.as_str()),
+            (false, "")
+        );
+    }
+
+    #[test]
+    fn a_refused_commit_shows_what_git_said_in_the_diff_pane_and_keeps_the_message() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "1\n");
+        repo.commit_all();
+        repo.write("f.txt", "2\n");
+        let mut app = repo.app();
+
+        press(&mut app, KeyCode::Char('c'));
+        type_text(&mut app, "Nothing staged");
+        press(&mut app, KeyCode::Enter);
+
+        let Some(refusal) = app.commit_prompt.refusal.clone() else {
+            panic!("no refusal shown");
+        };
+        assert!(refusal.contains("no changes added to commit"), "{refusal}");
+        app.handle(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(
+            app.commit_prompt.refusal.is_some(),
+            "scrolling hid the refusal"
+        );
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(
+            (
+                app.commit_prompt.refusal.is_none(),
+                app.commit_prompt.open,
+                app.commit_prompt.draft.as_str()
+            ),
+            (true, true, "Nothing staged")
+        );
+    }
+
+    #[test]
+    fn the_commit_prompt_edits_its_message_ignores_control_keys_and_esc_keeps_it() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "1\n");
+        repo.commit_all();
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Char('c'));
+
+        type_text(&mut app, "Fix q");
+        press(&mut app, KeyCode::Backspace);
+        let ctrl_c = app.handle(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        press(&mut app, KeyCode::Esc);
+        let typed_after_esc = press(&mut app, KeyCode::Char('j'));
+
+        assert_eq!(
+            (
+                ctrl_c,
+                typed_after_esc,
+                app.commit_prompt.open,
+                app.commit_prompt.draft.as_str()
+            ),
+            (Flow::Continue, Flow::Continue, false, "Fix ")
+        );
+    }
+
+    #[test]
+    fn q_while_a_commit_runs_says_so_and_does_not_quit() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "1\n");
+        repo.git(["add", "f.txt"]);
+        repo.git(["config", "core.hooksPath", ".git/hooks"]);
+        let hook = repo.path().join(".git/hooks/pre-commit");
+        repo.write(
+            &hook,
+            "#!/bin/sh\nwhile [ ! -e .git/go ]; do sleep 0.01; done\n",
+        );
+        let executable =
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
+        std::fs::set_permissions(&hook, executable).unwrap();
+        let mut app = repo.app();
+        press(&mut app, KeyCode::Char('c'));
+        type_text(&mut app, "Slow hook");
+        app.handle(KeyEvent::from(KeyCode::Enter));
+
+        let flow = app.handle(KeyEvent::from(KeyCode::Char('q')));
+        let message = app.message.clone();
+        repo.write(repo.path().join(".git/go"), "");
+        app.settle_commit();
+
+        assert_eq!(
+            (flow, message.as_deref()),
+            (Flow::Continue, Some(COMMIT_RUNNING))
+        );
+    }
+
+    #[test]
+    fn ctrl_d_in_the_terminal_pane_scrolls_a_shown_refusal() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "1\n");
+        let mut app = repo.app();
+        app.handle(KeyEvent::from(KeyCode::BackTab));
+        app.commit_prompt.refusal = Some("failed\n".repeat(20));
+        (app.diff_rows, app.diff_height) = (20, 4);
+
+        app.handle(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+
+        assert_eq!(
+            (
+                app.pane,
+                app.commit_prompt.refusal.is_some(),
+                app.diff_scroll
+            ),
+            (Pane::Terminal(Keys::Gunt), true, 2)
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::{
     io::stdout,
     os::unix::ffi::OsStrExt,
+    path::PathBuf,
     process::Command,
     time::{Duration, Instant},
 };
@@ -27,10 +28,19 @@ use crate::{
     ui::sanitise,
 };
 
-/// How long a switch waits on nvim before saying so on screen; nvim usually answers well within it.
-const QUIET_WAIT: Duration = Duration::from_millis(250);
+/// How long a wait on nvim or a refresh goes on before gunt says so on screen; either usually ends well within it.
+pub(crate) const QUIET_WAIT: Duration = Duration::from_millis(250);
 /// How often a switch waiting on nvim checks for Esc.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// Where a return from nvim puts the selection once what it waits on has been read.
+#[derive(Debug)]
+pub(crate) enum Landing {
+    /// The file at this repository-relative path, once the refresh has been read; then `Hunk`.
+    File { path: PathBuf, line: u32 },
+    /// The hunk for this worktree line of the file at this path, once its diff has been read.
+    Hunk { path: PathBuf, line: u32 },
+}
 
 /// What a switch waits on nvim for.
 #[derive(Clone, Copy, Debug)]
@@ -247,8 +257,8 @@ impl App {
         }
     }
 
-    /// Back from nvim: refreshes, then selects the file at nvim's cursor and the hunk of its diff containing the
-    /// line, else the nearest one.
+    /// Back from nvim: asks for a refresh, after which the file at nvim's cursor is selected, and once its diff is
+    /// read, the hunk containing the line, else the nearest one. A key pressed before then keeps its selection.
     #[tracing::instrument(skip_all)]
     pub(crate) fn resume(&mut self, cursor: Option<Cursor>) {
         self.refresh();
@@ -261,27 +271,57 @@ impl App {
             let name = sanitise(relative.unwrap_or(&place.path).as_os_str().as_bytes());
             self.notify(format!("{name}: unsaved changes in nvim"));
         }
-        let Some(path) = relative else {
+        if let Some(path) = relative {
+            self.landing = Some(Landing::File {
+                path: path.to_owned(),
+                line: place.line,
+            });
+        }
+    }
+
+    /// Selects the file a return from nvim is waiting to land on, now the refresh has been shown.
+    pub(crate) fn land_file(&mut self) {
+        let Some(Landing::File { path, line }) = self
+            .landing
+            .take_if(|landing| matches!(landing, Landing::File { .. }))
+        else {
             return;
         };
         // Only the Files list holds worktree files to find the cursor in.
         if self.focus != Focus::Files || !self.status.files.iter().any(|file| file.path == path) {
             return;
         }
-        let path = path.to_owned();
         let before = self.selected_key();
         let Some(row) = self.reveal(&path) else {
             return;
         };
         // Selected even when its diff fails, so the diff pane says why.
         self.files.state.select(Some(row));
-        if before != Some(Key::File(path)) {
+        if !matches!(&before, Some(Key::File(selected)) if *selected == path) {
             self.diff_scroll = 0;
             self.hunk = 0;
             self.load_diff();
         }
-        self.settle_diff();
-        if let Some(hunk) = self.hunk_for(place.line) {
+        match self.diff_load.is_pending() {
+            true => self.landing = Some(Landing::Hunk { path, line }),
+            false => self.land_hunk_at(line),
+        }
+    }
+
+    /// Selects the hunk a return from nvim is waiting to land on, now the selected file's diff has been shown,
+    /// unless a refresh has since selected another row.
+    pub(crate) fn land_hunk(&mut self) {
+        if let Some(Landing::Hunk { path, line }) = self
+            .landing
+            .take_if(|landing| matches!(landing, Landing::Hunk { .. }))
+            && self.selected_key() == Some(Key::File(path))
+        {
+            self.land_hunk_at(line);
+        }
+    }
+
+    fn land_hunk_at(&mut self, line: u32) {
+        if let Some(hunk) = self.hunk_for(line) {
             self.hunk = hunk;
             self.scroll_to_hunk();
         }
@@ -340,6 +380,13 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) -> Flow {
         app.handle(KeyEvent::from(code))
+    }
+
+    /// `resume`, then the refresh and diff it lands on, as the event loop shows them.
+    fn resume(app: &mut App, cursor: Option<Cursor>) {
+        app.resume(cursor);
+        app.settle_refresh();
+        app.settle_diff();
     }
 
     fn saved(path: PathBuf, line: u32) -> Option<Cursor> {
@@ -454,7 +501,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('j'));
 
-        app.resume(saved(repo.path().join("f.txt"), 2));
+        resume(&mut app, saved(repo.path().join("f.txt"), 2));
 
         assert_eq!(
             (
@@ -479,6 +526,61 @@ mod tests {
                 .replace("17\n", "seventeen\n"),
         );
         repo.write("g.txt", "G\n");
+    }
+
+    #[test]
+    fn returning_from_nvim_keeps_the_lists_until_git_answers_then_goes_to_its_cursor() {
+        let repo = TempRepo::new();
+        two_hunks(&repo);
+        let mut app = repo.app();
+
+        app.resume(saved(repo.path().join("g.txt"), 1));
+        let before = app.selected().map(|file| file.path.clone());
+        app.settle_refresh();
+        app.settle_diff();
+
+        assert_eq!(
+            (before, app.selected().map(|file| file.path.clone())),
+            (Some("f.txt".into()), Some("g.txt".into()))
+        );
+    }
+
+    #[test]
+    fn a_key_pressed_before_the_return_from_nvim_lands_keeps_its_selection_over_nvims_cursor() {
+        let repo = TempRepo::new();
+        two_hunks(&repo);
+        repo.write("h.txt", "h\n");
+        let mut app = repo.app();
+
+        app.resume(saved(repo.path().join("h.txt"), 1));
+        press(&mut app, KeyCode::Char('j'));
+        app.settle_refresh();
+        app.settle_diff();
+
+        assert_eq!(
+            app.selected().map(|file| file.path.clone()),
+            Some("g.txt".into())
+        );
+    }
+
+    #[test]
+    fn a_return_from_nvim_waiting_on_a_files_diff_lands_no_hunk_in_another_file_a_refresh_selected()
+    {
+        let repo = TempRepo::new();
+        two_hunks(&repo);
+        let mut app = repo.app();
+
+        app.resume(saved(repo.path().join("g.txt"), 17));
+        app.settle_refresh();
+        repo.write("g.txt", "g\n");
+        app.refresh();
+        app.settle_refresh();
+        app.settle_diff();
+
+        assert_eq!(
+            (app.selected().map(|file| file.path.clone()), app.hunk),
+            (Some("f.txt".into()), 0)
+        );
     }
 
     #[test]
@@ -541,7 +643,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('j'));
 
-        app.resume(saved(repo.path().join("d/f.txt"), 1));
+        resume(&mut app, saved(repo.path().join("d/f.txt"), 1));
 
         let content = app
             .hunks()
@@ -558,7 +660,7 @@ mod tests {
         let mut app = repo.app();
         press(&mut app, KeyCode::Enter);
 
-        app.resume(saved(repo.path().join("d/f.txt"), 1));
+        resume(&mut app, saved(repo.path().join("d/f.txt"), 1));
 
         assert_eq!(
             app.selected().map(|entry| entry.path.clone()),
@@ -628,7 +730,7 @@ mod tests {
         two_hunks(&repo);
         let mut app = repo.app();
 
-        app.resume(saved(repo.path().join("f.txt"), 17));
+        resume(&mut app, saved(repo.path().join("f.txt"), 17));
 
         assert_eq!(app.hunk, 1);
     }
@@ -641,7 +743,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('j'));
 
-        app.resume(saved(repo.path().join("f.txt"), 5));
+        resume(&mut app, saved(repo.path().join("f.txt"), 5));
 
         assert_eq!(app.hunk, 0);
     }
@@ -652,7 +754,7 @@ mod tests {
         two_hunks(&repo);
         let mut app = repo.app();
 
-        app.resume(saved(repo.path().join("g.txt"), 1));
+        resume(&mut app, saved(repo.path().join("g.txt"), 1));
 
         assert_eq!(
             app.selected().map(|entry| entry.path.clone()),
@@ -666,13 +768,16 @@ mod tests {
         two_hunks(&repo);
         let mut app = repo.app();
 
-        app.resume(Some(Cursor {
-            place: Place {
-                path: repo.path().join("f.txt"),
-                line: 17,
-            },
-            buffer: Buffer::Unsaved,
-        }));
+        resume(
+            &mut app,
+            Some(Cursor {
+                place: Place {
+                    path: repo.path().join("f.txt"),
+                    line: 17,
+                },
+                buffer: Buffer::Unsaved,
+            }),
+        );
 
         assert_eq!(
             (app.hunk, app.message.as_deref()),
@@ -690,7 +795,7 @@ mod tests {
             (1..=20).map(|n| format!("{n}\n")).collect::<String>(),
         );
 
-        app.resume(saved(repo.path().join("f.txt"), 2));
+        resume(&mut app, saved(repo.path().join("f.txt"), 2));
 
         assert_eq!(
             app.selected().map(|entry| entry.path.clone()),
@@ -721,7 +826,7 @@ mod tests {
 
         // Index line 20, the staged section's first hunk after the unstaged one; unmapped, line 30 is nearer the
         // second staged hunk.
-        app.resume(saved(repo.path().join("f.txt"), 30));
+        resume(&mut app, saved(repo.path().join("f.txt"), 30));
 
         assert_eq!((app.focus, app.hunk), (Focus::Files, 1));
     }
@@ -732,7 +837,7 @@ mod tests {
         staged_under_unstaged(&repo);
         let mut app = repo.app();
 
-        app.resume(saved(repo.path().join("f.txt"), 3));
+        resume(&mut app, saved(repo.path().join("f.txt"), 3));
 
         assert_eq!(
             (
@@ -752,7 +857,7 @@ mod tests {
         let mut app = repo.app();
         press(&mut app, KeyCode::Char('j'));
 
-        app.resume(saved(repo.path().join("f.txt"), 1));
+        resume(&mut app, saved(repo.path().join("f.txt"), 1));
 
         assert_eq!(
             (
@@ -771,7 +876,7 @@ mod tests {
         repo.git(["rm", "-q", "--cached", "f.txt"]);
         let mut app = repo.app();
 
-        app.resume(saved(repo.path().join("f.txt"), 1));
+        resume(&mut app, saved(repo.path().join("f.txt"), 1));
 
         assert_eq!((app.focus, app.hunk), (Focus::Files, 0));
     }

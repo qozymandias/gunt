@@ -13,6 +13,7 @@ use rootcause::prelude::*;
 
 use crate::version::Version;
 
+pub mod commit;
 pub mod diff;
 pub mod log;
 pub mod patch;

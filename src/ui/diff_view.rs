@@ -1,7 +1,7 @@
 //! The selected file's or directory's diff: plain coloured text, or highlighted as nvim draws it once nvim has.
 
 use std::{
-    iter,
+    iter, mem,
     ops::{Range, RangeInclusive},
     os::unix::ffi::OsStrExt,
 };
@@ -45,8 +45,19 @@ impl App {
             let paint = self.paint.as_ref()?;
             Some((&paint.theme, paint.sections.get(index)?))
         };
-        let rows = match &self.diff {
-            Diff::File { sections, .. } => sections
+        let base = self
+            .paint
+            .as_ref()
+            .map_or(Style::new(), |paint| paint.theme.base());
+        let block = self.outline(outline).block(title).style(base);
+        let inner = block.inner(area);
+        let rows = match (&self.commit_prompt.refusal, &self.diff) {
+            (Some(refusal), _) => refusal
+                .lines()
+                .flat_map(|line| wrap(&sanitise(line.as_bytes()), usize::from(inner.width)))
+                .map(Line::raw)
+                .collect(),
+            (None, Diff::File { sections, .. }) => sections
                 .iter()
                 .enumerate()
                 .scan(0, |first, (index, section)| {
@@ -66,7 +77,7 @@ impl App {
                 })
                 .flatten()
                 .collect::<Vec<_>>(),
-            Diff::Dir { files, .. } => files
+            (None, Diff::Dir { files, .. }) => files
                 .iter()
                 .scan(0, |first, (file, sections)| {
                     let start = *first;
@@ -96,15 +107,12 @@ impl App {
                 })
                 .collect(),
         };
-        let base = self
-            .paint
-            .as_ref()
-            .map_or(Style::new(), |paint| paint.theme.base());
-        let block = self.outline(outline).block(title).style(base);
-        self.diff_height = usize::from(block.inner(area).height);
+        self.diff_height = usize::from(inner.height);
         self.diff_rows = rows.len();
         // A shorter pane, on resize, can leave the line cursor below the view.
-        self.scroll_to_line();
+        if self.commit_prompt.refusal.is_none() {
+            self.scroll_to_line();
+        }
         // The diff may have shrunk since the last scroll, on refresh or resize.
         self.diff_scroll = self
             .diff_scroll
@@ -114,7 +122,6 @@ impl App {
             .skip(self.diff_scroll)
             .take(self.diff_height)
             .collect::<Vec<_>>();
-        let inner = block.inner(area);
         frame.render_widget(block, area);
         // Text rather than Paragraph, which styles only a line's text: a changed line's background fills its row.
         frame.render_widget(Text::from(visible), inner);
@@ -123,6 +130,9 @@ impl App {
     /// `<sides>: <path>` for a file, `<commit>: <path>` for an open commit's file, `<dir>/ (<n> files)` for a
     /// directory.
     fn diff_title(&self) -> String {
+        if self.commit_prompt.refusal.is_some() {
+            return " Commit refused ".to_owned();
+        }
         if self.diff_load.is_pending() {
             return " Diff (loading) ".to_owned();
         }
@@ -529,5 +539,34 @@ impl Theme {
 impl From<Rgb> for Color {
     fn from(Rgb(rgb): Rgb) -> Self {
         Color::from_u32(rgb)
+    }
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let (mut rows, last, _) = Span::raw(text).styled_graphemes(Style::new()).fold(
+        (Vec::new(), String::new(), 0),
+        |(mut rows, mut row, used), grapheme| {
+            let columns = Span::raw(grapheme.symbol).width();
+            let used = if used > 0 && used + columns > width {
+                rows.push(mem::take(&mut row));
+                0
+            } else {
+                used
+            };
+            row.push_str(grapheme.symbol);
+            (rows, row, used + columns)
+        },
+    );
+    rows.push(last);
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap;
+
+    #[test]
+    fn wrap_measures_an_emoji_with_its_variation_selector_as_one_wide_cell() {
+        assert_eq!(wrap("ab\u{2764}\u{fe0f}X", 3), ["ab", "\u{2764}\u{fe0f}X"]);
     }
 }

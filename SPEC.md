@@ -37,6 +37,9 @@ plain, exactly as `nvim <file>` would show the file.
 9. The Files list groups files by directory, as lazygit's file tree does. Enter on a directory collapses or
    expands it, `space` stages or unstages everything under it, and the diff pane shows every file under it.
    `` ` `` switches the list between the tree and a flat list of full paths.
+10. I press `c` anywhere in gunt, type a one-line message and press Enter, and what I staged is committed with
+   my hooks run. If git or a hook refuses, I read everything it printed in the diff pane, and `c` brings my
+   message back to fix and retry.
 
 ### Core flows
 
@@ -62,12 +65,14 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 5. On exit: re-enter the TUI at the terminal's current size (it may have been resized in nvim) and draw the
    frame from before the switch, so the screen is back while git is read. Then read the server's current
    buffer path and cursor line over RPC. If the buffer is modified, map
-   the buffer line to a disk line and show `<path>: unsaved changes in nvim`. Refresh status and diff, then,
+   the buffer line to a disk line and show `<path>: unsaved changes in nvim`. Ask for a refresh (see Files
+   list, Refresh), which leaves the keys live. When it lands, and once the selected row's diff is read,
    when the Files list has that file, select its row (expanding its collapsed directories) and a hunk for
    that line, in this order: a hunk containing it in the unstaged section; a hunk containing it in the staged
    section (the line mapped to index coordinates); the nearest hunk (`FileDiff::hunk_at`) in the unstaged
    section, else in the staged section. The row is selected even when its diff fails, so the diff pane shows
-   why. Draw again.
+   why. Draw again. A key pressed before then cancels this placement, so it does not move the selection the
+   key made.
 
 **nvim to gunt**
 - `<leader>gg` (normal mode) runs `:detach`. Mapped by gunt over RPC after the server reaches `VimEnter`, so
@@ -285,7 +290,9 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   read again from the current `HEAD`, as many pages as were loaded, and one more if the selected commit is
   not among them. It is kept as is when neither `HEAD` nor any ref (the whole `for-each-ref` output, upstreams
   included) moved. The selected commit stays selected by full hash; when it is no longer among them (a reset
-  or branch switch), the top row is selected and an open commit's files are closed back to the log.
+  or branch switch), the top row is selected and an open commit's files are closed back to the log. The log
+  is read with the status, on the refresh worker (see Files list, Refresh). A log read with fewer pages than
+  have been loaded since it was asked for, or lacking a commit selected since, is dropped and read again.
   Staging or unstaging (`space`) re-reads the status only: it cannot move `HEAD`, so a commit made outside
   gunt appears in the log on the next refresh.
 - Enter on a commit lists that commit's changed files in the Files list's slot (title: abbreviated hash and
@@ -315,6 +322,29 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 - Read-only: staging keys do nothing in the log or a commit's files.
 - A failing git command shows its error in the diff pane (for a file) or in place of the list (for the log or
   a commit's files), never a crash.
+
+**Commit (`c`)**
+- `c` in any pane, outside the terminal's input mode, opens a one-line `Commit message` prompt over the panes,
+  which all lose their focused outline, with the terminal cursor after the message. Typed characters append,
+  Backspace deletes the last one, Esc closes the prompt; a key held with Ctrl, Alt or Super does nothing, so
+  Ctrl-c neither quits nor types. A message wider than the prompt shows its end.
+- Enter runs `git commit -m <message>` on a thread of its own (hooks can be slow) with stdin closed, so a hook
+  cannot read gunt's terminal, and stdout and stderr in one pipe: git says `nothing to commit` on stdout
+  (`builtin/commit.c` runs the status on stdout) and runs hooks with their stdout sent to stderr (`hook.c` sets
+  `stdout_to_stderr`; git master, 2026-12-04). The status line says `committing...` meanwhile,
+  and `c` again says `a commit is already running`. Traced as a `git` span, subcommand `commit`, with an
+  `outcome` of `made` or `refused`; the message is not recorded.
+- Either way, both lists are refreshed, as a hook may change files. On success the message is cleared and the
+  new commit is at the top of the log. On a refusal (a non-zero exit) the diff pane is titled
+  `Commit refused` and shows everything git and its hooks printed, from the top, long lines wrapped, scrolled
+  with `^d`/`^u` in any pane (the Terminal pane's included); the next other key returns it to the diff. The
+  message is kept for the next `c`, as it is across Esc.
+- `q` while a commit runs says `a commit is running - quit once it finishes` and stays: quitting would close
+  the pipe git and its hooks write to, and a hook that then prints dies of SIGPIPE.
+- An empty message is git's to refuse (`Aborting commit due to empty commit message.`).
+- Known limits: pasting several lines commits at the first newline, as bracketed paste is off; a GPG signing
+  prompt in the terminal (pinentry-curses) has no terminal to draw on (UNVERIFIED); staging while a commit runs
+  can fail on `index.lock`, and says so.
 
 **Files list**
 - One list, titled `Files (<n>)` with `n` the number of paths, replaces the Unstaged and Staged lists: one
@@ -384,6 +414,13 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   directory into its first file in tree order; switching to the tree keeps the file and expands its
   collapsed ancestors. Selecting a file for gunt's own reasons (the return from nvim) expands its collapsed
   ancestors first.
+- Refresh: the status (and, for a full refresh, the log) is read on a worker thread named `refresh`, so keys
+  never wait on it. Until it answers, both lists stay as they were and keys act on them; the answer is
+  applied to the selection and focus as they are when it lands. Refreshes asked for meanwhile merge into
+  one: the log is read if any asked for it, and the index's stat data is saved if any asked to save it.
+  After 250ms the status line says `refreshing...` (below a message and `committing...`). `space`, in the
+  Files list or the diff, waits for a pending refresh first, so it decides on the status git now reports.
+  Traced as `refresh` and `refresh_log` spans on the worker's thread.
 - Directory diff: the diff pane, titled `<dir>/ (<n> files)` (`1 file` for one), shows each file under the directory
   (collapsed ones too) in tree order: a header row with its two-character code and full path, then its diff
   exactly as selecting that file shows it (both sections for a file changed on both), or its error. It is
@@ -466,6 +503,7 @@ src/git/mod.rs         -> Repo (git CLI wrapper)
 src/git/status.rs      -> porcelain v2 parsing
 src/git/diff.rs        -> unified diff parsing: FileDiff, Hunk, DiffLine
 src/git/log.rs         -> commit log pages and a commit's changed files
+src/git/commit.rs      -> git commit of the index, with git's and its hooks' output
 src/git/patch.rs       -> patch generation for hunk/line (un)staging
 src/nvim/mod.rs        -> Server lifecycle and RPC handle
 src/nvim/highlight.rs  -> span requests and caching
@@ -571,8 +609,8 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
   action.
 - Ask first: adding a dependency not listed above; changing the minimum nvim version; any change to how gunt
   handles the user's nvim config (e.g. `--clean`, extra `-u`); writing to user files or global git config.
-- Never: run git commands that move HEAD, rewrite history, or discard changes; `git commit` on the user's
-  behalf; bundle syntax grammars; leave a server or socket behind after gunt exits.
+- Never: run git commands that move HEAD, rewrite history, or discard changes, except `git commit` of the
+  index on the user's `c` and Enter; bundle syntax grammars; leave a server or socket behind after gunt exits.
 
 ## Success Criteria
 
@@ -642,13 +680,21 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
    - `space` on a partly staged file leaves the index as `git add -A <path>`; `space` again leaves it as
      `git reset -q <path>`.
    - Returning from nvim with the cursor in a staged-only hunk of a partly staged file selects that hunk.
+12. Commit, by tests against temp repos with real `git`, then walked through live:
+   - `c`, a message and Enter commit only the staged changes under that subject; the Files list keeps the
+     unstaged ones and the log shows the new commit at the top.
+   - With nothing staged, and with a pre-commit hook that prints and exits 1, nothing is committed, the diff
+     pane shows git's or the hook's output, `^d` keeps it shown, and `c` reopens the prompt with the message.
 
 ## Decisions (2026-11-14)
 
 - If no quit override is robust, the fallback is accepted: detect the server exiting, restart it on the next
   `e`, and show `nvim restarted - LSP cold`.
 - Overriding an existing `<leader>gg` mapping with a one-time status-line notice is accepted.
-- Commit is a v1.1 item: `git commit` with `GIT_EDITOR` pointed at the hidden server. Out of v1.
+- Commit was planned for v1.1 as `git commit` with `GIT_EDITOR` pointed at the hidden server. Replaced
+  2026-12-04 by an inline one-line prompt (lazygit's `c`), chosen by the user with no amend and git's full
+  output in the diff pane on a refusal: `GIT_EDITOR` needs an editor that blocks until the message is written,
+  and nvim's `--remote-wait` is "Not yet supported by Nvim" (`doc/remote.txt`, nvim 0.12.4).
 - Launched from inside nvim, v1 starts its own server; duplicate LSP servers are accepted for v1.
 - `portable-pty` and `vt100` are approved as dev-dependencies for the latency harness, subject to vetting
   when added.
@@ -691,6 +737,10 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
   resize events and on the return from nvim. A fullscreen viewport asks for the size before every frame, and
   traces of key-repeat scrolling put frames of 30-113ms there, before rendering; why the ask blocks is
   UNVERIFIED.
+- 2026-12-04, refresh off the main thread: a trace showed keys frozen for 1.5-6.8s while status and log were
+  read on the main thread (`r`, the return from nvim, staging). Reads now run on a worker; `space` waits for
+  a pending one, as staging decides on the status. The startup read stays on the main thread, as there is
+  nothing to show before it.
 
 ## Open Questions
 

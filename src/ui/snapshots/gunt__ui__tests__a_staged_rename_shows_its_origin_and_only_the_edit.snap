@@ -18,4 +18,4 @@ expression: terminal.backend()
 "│                                                                      │"
 "│                                                                      │"
 "└──────────────────────────────────────────────────────────────────────┘"
-"j/k move  ^j/^k half page  enter hunks/fold  e edit  space stage  ` tree"
+"j/k move  ^j/^k page  enter hunks/fold  e edit  space stage  c commit  `"

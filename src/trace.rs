@@ -110,6 +110,29 @@ mod tests {
     }
 
     #[test]
+    fn a_trace_records_a_commit_like_other_git_commands_with_its_outcome() {
+        let repo = TempRepo::new();
+        let dir = TempDir::new();
+        let (trace, layer) = Trace::create(dir.path()).unwrap();
+
+        repo.write("a", "1\n");
+        repo.git(["add", "a"]);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            repo.repo().commit("made").unwrap();
+            repo.repo().commit("refused").unwrap();
+        });
+        let path = trace.finish();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains(r#""subcommand":"commit""#)
+                && written.contains(r#""outcome":"made""#)
+                && written.contains(r#""outcome":"refused""#),
+            "{written}"
+        );
+    }
+
+    #[test]
     fn a_trace_records_how_much_each_git_command_printed() {
         let repo = TempRepo::new();
         let dir = TempDir::new();
