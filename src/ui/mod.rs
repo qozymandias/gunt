@@ -345,6 +345,52 @@ mod tests {
         insta::assert_snapshot!(draw(&mut app, 72, 17).backend());
     }
 
+    /// The foreground of the sign column on the rows `[unstaged header, -, +, staged header, -, +]` of a file
+    /// changed on both sides, whose unstaged change is `ONE` and staged change `TWO`.
+    fn stacked_colours(terminal: &Terminal<TestBackend>) -> [Color; 6] {
+        [
+            ("\u{2502}unstaged", 1),
+            ("-one", 0),
+            ("+ONE", 0),
+            ("\u{2502}staged", 1),
+            ("-two", 0),
+            ("+TWO", 0),
+        ]
+        .map(|(needle, offset)| cell_of(terminal, needle, offset).fg)
+    }
+
+    #[test]
+    fn a_partly_staged_files_staged_section_has_yellow_signs_and_header() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "one\ntwo\n");
+        repo.commit_all();
+        repo.write("f.txt", "one\nTWO\n");
+        repo.git(["add", "f.txt"]);
+        repo.write("f.txt", "ONE\nTWO\n");
+        let mut app = repo.app();
+
+        let colours = stacked_colours(&draw(&mut app, 72, 17));
+
+        use Color::{Green, Magenta, Red, Yellow};
+        assert_eq!(colours, [Magenta, Red, Green, Yellow, Yellow, Yellow]);
+    }
+
+    #[test]
+    fn a_directorys_partly_staged_file_has_yellow_signs_and_header_in_its_staged_section() {
+        let repo = TempRepo::new();
+        repo.write("d/f.txt", "one\ntwo\n");
+        repo.commit_all();
+        repo.write("d/f.txt", "one\nTWO\n");
+        repo.git(["add", "d/f.txt"]);
+        repo.write("d/f.txt", "ONE\nTWO\n");
+        let mut app = repo.app();
+
+        let colours = stacked_colours(&draw(&mut app, 72, 20));
+
+        use Color::{Green, Magenta, Red, Yellow};
+        assert_eq!(colours, [Magenta, Red, Green, Yellow, Yellow, Yellow]);
+    }
+
     #[test]
     fn each_file_is_one_row_with_its_staged_letter_green_and_unstaged_red() {
         let repo = TempRepo::new();
@@ -1040,6 +1086,28 @@ mod tests {
         app.lsp = Err("percentage is 49.6, not a count".to_owned());
 
         insta::assert_snapshot!(draw(&mut app, 100, 8).backend());
+    }
+
+    #[test]
+    fn a_diff_with_rows_below_the_view_marks_its_bottom_border() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+        let mut app = repo.app();
+        let bottom = |terminal: &Terminal<TestBackend>| {
+            (8..40)
+                .map(|x| terminal.backend().buffer()[(x, 5)].symbol().to_owned())
+                .collect::<String>()
+        };
+
+        let top = bottom(&draw(&mut app, 40, 7));
+        app.diff_scroll = 100;
+        let end = bottom(&draw(&mut app, 40, 7));
+
+        assert_eq!(
+            (top.contains('\u{25bc}'), end.contains('\u{25bc}')),
+            (true, false),
+            "{top}\n{end}"
+        );
     }
 
     #[test]

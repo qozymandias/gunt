@@ -86,7 +86,7 @@ impl Repo {
             true => Vec::new(),
             false => self
                 .git()
-                .args(["cat-file", "--batch"])
+                .args(["cat-file", "--batch", "--buffer"])
                 .feed(&input, &[0])?,
         };
         let mut answers = Answers(&output);

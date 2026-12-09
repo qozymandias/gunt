@@ -73,7 +73,13 @@ impl App {
                         section
                             .lead(self.entry_of(section), sections.len())
                             .into_iter()
-                            .chain(section.body(local, selected, marks.as_ref(), painted(index))),
+                            .chain(section.body(
+                                local,
+                                selected,
+                                marks.as_ref(),
+                                painted(index),
+                                section.signs(sections.len()),
+                            )),
                     )
                 })
                 .flatten()
@@ -102,7 +108,13 @@ impl App {
                             section
                                 .lead(file.entry(section), sections.len())
                                 .into_iter()
-                                .chain(section.body(None, selected, None, painted(start + index)))
+                                .chain(section.body(
+                                    None,
+                                    selected,
+                                    None,
+                                    painted(start + index),
+                                    section.signs(sections.len()),
+                                ))
                         });
                     iter::once(Line::from(header)).chain(diffs)
                 })
@@ -123,6 +135,10 @@ impl App {
             .skip(self.diff_scroll)
             .take(self.diff_height)
             .collect::<Vec<_>>();
+        let block = match self.diff_scroll + self.diff_height < self.diff_rows {
+            true => block.title_bottom(Line::from(" \u{25bc} ").centered()),
+            false => block,
+        };
         frame.render_widget(block, area);
         // Text rather than Paragraph, which styles only a line's text: a changed line's background fills its row.
         frame.render_widget(Text::from(visible), inner);
@@ -227,7 +243,10 @@ impl App {
                     _ => None,
                 };
                 *first += count;
-                *above += lead + section.body(None, Style::new(), None, None).len();
+                *above += lead
+                    + section
+                        .body(None, Style::new(), None, None, Signs::ByChange)
+                        .len();
                 Some(row)
             })
             .flatten()
@@ -264,10 +283,14 @@ impl Section {
     /// The rows above its diff, for `entry`: its side when it is one of `count` stacked sections, and the path a
     /// rename came from.
     fn lead(&self, entry: Option<&Entry>, count: usize) -> Vec<Line<'static>> {
+        let colour = match self.signs(count) {
+            Signs::ByChange => Color::Magenta,
+            Signs::Staged => Color::Yellow,
+        };
         let header = self
             .side
             .filter(|_| count > 1)
-            .map(|side| Line::styled(side.name().to_lowercase(), Style::new().magenta().bold()));
+            .map(|side| Line::styled(side.name().to_lowercase(), Style::new().fg(colour).bold()));
         let origin = entry.and_then(|entry| match &entry.change {
             Change::Renamed { from } => Some(Line::styled(
                 format!("renamed from {}", sanitise(from.as_os_str().as_bytes())),
@@ -286,15 +309,37 @@ impl Section {
         highlight: Style,
         marks: Option<&Marks>,
         painted: Painted,
+        signs: Signs,
     ) -> Vec<Line<'static>> {
         match &self.diff {
             Err(message) => message
                 .lines()
                 .map(|line| Line::styled(sanitise(line.as_bytes()), Style::new().red()))
                 .collect(),
-            Ok(diff) => diff.rows(selected, highlight, marks, painted, self.snapshots.code()),
+            Ok(diff) => diff.rows(
+                selected,
+                highlight,
+                marks,
+                painted,
+                self.snapshots.code(),
+                signs,
+            ),
         }
     }
+
+    /// Yellow signs for the staged one of `count` stacked sections, telling it from the unstaged one.
+    fn signs(&self, count: usize) -> Signs {
+        match (self.side, count > 1) {
+            (Some(Side::Staged), true) => Signs::Staged,
+            _ => Signs::ByChange,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Signs {
+    ByChange,
+    Staged,
 }
 
 /// How a line selection marks a line.
@@ -340,6 +385,7 @@ impl FileDiff {
         marks: Option<&Marks>,
         painted: Painted,
         file: Code,
+        signs: Signs,
     ) -> Vec<Line<'static>> {
         let dim = Style::new().dark_gray();
         let mode = self.mode.iter().map(|mode| {
@@ -388,7 +434,7 @@ impl FileDiff {
                                     marks.map_or(Mark::Outside, |marks| marks.mark((index, line)));
                                 let painted =
                                     painted.map(|(theme, paint)| (theme, paint.spans(diff_line)));
-                                diff_line.rows(mark, painted)
+                                diff_line.rows(mark, painted, signs)
                             });
                     iter::once(header).chain(lines)
                 })
@@ -429,13 +475,17 @@ impl DiffLine {
         &self,
         mark: Mark,
         painted: Option<(&Theme, &[nvim::Span])>,
+        signs: Signs,
     ) -> impl Iterator<Item = Line<'static>> {
         let (sign, colour) = match self.kind {
             LineKind::Context => (" ", None),
             LineKind::Added => ("+", Some(Color::Green)),
             LineKind::Removed => ("-", Some(Color::Red)),
         };
-        let sign_style = colour.map_or(Style::new(), |colour| Style::new().fg(colour));
+        let sign_style = match signs {
+            Signs::ByChange => colour.map_or(Style::new(), |colour| Style::new().fg(colour)),
+            Signs::Staged => Style::new().yellow(),
+        };
         let sign_style = match mark {
             Mark::Cursor => sign_style.reversed(),
             Mark::Outside | Mark::Range => sign_style,
