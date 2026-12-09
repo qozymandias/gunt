@@ -78,7 +78,7 @@ impl App {
                                 selected,
                                 marks.as_ref(),
                                 painted(index),
-                                section.signs(sections.len()),
+                                section.tint(sections.len()),
                             )),
                     )
                 })
@@ -113,7 +113,7 @@ impl App {
                                     selected,
                                     None,
                                     painted(start + index),
-                                    section.signs(sections.len()),
+                                    section.tint(sections.len()),
                                 ))
                         });
                     iter::once(Line::from(header)).chain(diffs)
@@ -245,7 +245,7 @@ impl App {
                 *first += count;
                 *above += lead
                     + section
-                        .body(None, Style::new(), None, None, Signs::ByChange)
+                        .body(None, Style::new(), None, None, Tint::ByChange)
                         .len();
                 Some(row)
             })
@@ -283,9 +283,9 @@ impl Section {
     /// The rows above its diff, for `entry`: its side when it is one of `count` stacked sections, and the path a
     /// rename came from.
     fn lead(&self, entry: Option<&Entry>, count: usize) -> Vec<Line<'static>> {
-        let colour = match self.signs(count) {
-            Signs::ByChange => Color::Magenta,
-            Signs::Staged => Color::Yellow,
+        let colour = match self.tint(count) {
+            Tint::ByChange => Color::Magenta,
+            Tint::Staged => Color::Yellow,
         };
         let header = self
             .side
@@ -309,7 +309,7 @@ impl Section {
         highlight: Style,
         marks: Option<&Marks>,
         painted: Painted,
-        signs: Signs,
+        tint: Tint,
     ) -> Vec<Line<'static>> {
         match &self.diff {
             Err(message) => message
@@ -322,24 +322,49 @@ impl Section {
                 marks,
                 painted,
                 self.snapshots.code(),
-                signs,
+                tint,
             ),
         }
     }
 
-    /// Yellow signs for the staged one of `count` stacked sections, telling it from the unstaged one.
-    fn signs(&self, count: usize) -> Signs {
+    /// Yellow for the staged one of `count` stacked sections, telling it from the unstaged one.
+    fn tint(&self, count: usize) -> Tint {
         match (self.side, count > 1) {
-            (Some(Side::Staged), true) => Signs::Staged,
-            _ => Signs::ByChange,
+            (Some(Side::Staged), true) => Tint::Staged,
+            _ => Tint::ByChange,
         }
     }
 }
 
 #[derive(Clone, Copy)]
-enum Signs {
+enum Tint {
     ByChange,
     Staged,
+}
+
+impl Tint {
+    fn background(self, rgb: Rgb) -> Color {
+        match self {
+            Self::ByChange => Color::from(rgb),
+            Self::Staged => Color::from(rgb.yellowed()),
+        }
+    }
+}
+
+impl Rgb {
+    fn yellowed(self) -> Self {
+        let [_, red, green, blue] = self.0.to_be_bytes();
+        let quarter_to = |from: u8, to: u8| {
+            from.saturating_add(to.saturating_sub(from) / 4)
+                .saturating_sub(from.saturating_sub(to) / 4)
+        };
+        Self(u32::from_be_bytes([
+            0,
+            quarter_to(red, 0xff),
+            quarter_to(green, 0xff),
+            quarter_to(blue, 0),
+        ]))
+    }
 }
 
 /// How a line selection marks a line.
@@ -385,7 +410,7 @@ impl FileDiff {
         marks: Option<&Marks>,
         painted: Painted,
         file: Code,
-        signs: Signs,
+        tint: Tint,
     ) -> Vec<Line<'static>> {
         let dim = Style::new().dark_gray();
         let mode = self.mode.iter().map(|mode| {
@@ -434,7 +459,7 @@ impl FileDiff {
                                     marks.map_or(Mark::Outside, |marks| marks.mark((index, line)));
                                 let painted =
                                     painted.map(|(theme, paint)| (theme, paint.spans(diff_line)));
-                                diff_line.rows(mark, painted, signs)
+                                diff_line.rows(mark, painted, tint)
                             });
                     iter::once(header).chain(lines)
                 })
@@ -475,17 +500,16 @@ impl DiffLine {
         &self,
         mark: Mark,
         painted: Option<(&Theme, &[nvim::Span])>,
-        signs: Signs,
+        tint: Tint,
     ) -> impl Iterator<Item = Line<'static>> {
-        let (sign, colour) = match self.kind {
-            LineKind::Context => (" ", None),
-            LineKind::Added => ("+", Some(Color::Green)),
-            LineKind::Removed => ("-", Some(Color::Red)),
+        let (sign, colour) = match (self.kind, tint) {
+            (LineKind::Context, _) => (" ", None),
+            (LineKind::Added, Tint::ByChange) => ("+", Some(Color::Green)),
+            (LineKind::Removed, Tint::ByChange) => ("-", Some(Color::Red)),
+            (LineKind::Added, Tint::Staged) => ("+", Some(Color::Yellow)),
+            (LineKind::Removed, Tint::Staged) => ("-", Some(Color::Yellow)),
         };
-        let sign_style = match signs {
-            Signs::ByChange => colour.map_or(Style::new(), |colour| Style::new().fg(colour)),
-            Signs::Staged => Style::new().yellow(),
-        };
+        let sign_style = colour.map_or(Style::new(), |colour| Style::new().fg(colour));
         let sign_style = match mark {
             Mark::Cursor => sign_style.reversed(),
             Mark::Outside | Mark::Range => sign_style,
@@ -509,8 +533,8 @@ impl DiffLine {
             Some((theme, spans)) => {
                 let background = match (selected, self.kind) {
                     (true, _) => Some(theme.visual.map_or(Color::DarkGray, Color::from)),
-                    (false, LineKind::Added) => theme.added.map(Color::from),
-                    (false, LineKind::Removed) => theme.removed.map(Color::from),
+                    (false, LineKind::Added) => theme.added.map(|rgb| tint.background(rgb)),
+                    (false, LineKind::Removed) => theme.removed.map(|rgb| tint.background(rgb)),
                     (false, LineKind::Context) => None,
                 };
                 let line_style = background.map_or(theme.base(), |bg| theme.base().bg(bg));

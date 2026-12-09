@@ -392,6 +392,50 @@ mod tests {
     }
 
     #[test]
+    fn a_partly_staged_files_staged_lines_have_yellow_text() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "one\ntwo\n");
+        repo.commit_all();
+        repo.write("f.txt", "one\nTWO\n");
+        repo.git(["add", "f.txt"]);
+        repo.write("f.txt", "ONE\nTWO\n");
+        let mut app = repo.app();
+
+        let terminal = draw(&mut app, 72, 17);
+
+        let colours =
+            ["-one", "+ONE", "-two", "+TWO"].map(|needle| cell_of(&terminal, needle, 1).fg);
+        use Color::{Green, Red, Yellow};
+        assert_eq!(colours, [Red, Green, Yellow, Yellow]);
+    }
+
+    #[test]
+    fn a_partly_staged_files_highlighted_staged_lines_have_yellowed_backgrounds() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "one\ntwo\n");
+        repo.commit_all();
+        repo.write("f.txt", "one\nTWO\n");
+        repo.git(["add", "f.txt"]);
+        repo.write("f.txt", "ONE\nTWO\n");
+        let mut app = repo.app();
+        app.settle_diff();
+        app.paint = Some(Paint {
+            theme: theme(),
+            sections: vec![SectionPaint::default(), SectionPaint::default()],
+        });
+
+        let terminal = draw(&mut app, 72, 17);
+
+        let backgrounds =
+            ["-one", "+ONE", "-two", "+TWO"].map(|needle| cell_of(&terminal, needle, 1).bg);
+        let rgb = Color::from_u32;
+        assert_eq!(
+            backgrounds,
+            [rgb(REMOVED), rgb(ADDED), rgb(0x63_3f_00), rgb(0x3f_63_00)]
+        );
+    }
+
+    #[test]
     fn each_file_is_one_row_with_its_staged_letter_green_and_unstaged_red() {
         let repo = TempRepo::new();
         ["both.txt", "gone.txt", "del.txt"]

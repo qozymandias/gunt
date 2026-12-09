@@ -1,6 +1,6 @@
 [package]
 name = "gunt"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "A lazygit-style terminal git UI that keeps a warm nvim server and hands off to it for editing"

@@ -395,9 +395,11 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
 - Diff: a file changed on one side shows that side's diff as before, titled `Unstaged: <path>` or
   `Staged: <path>`. A file changed on both is titled `Unstaged + Staged: <path>` and stacks two sections,
   each opened by a header row (`unstaged`, `staged`): its unstaged diff, then its staged diff, each read,
-  highlighted and failing exactly as alone. The staged section's header and its `+`/`-` signs are yellow, so it
-  reads apart from the unstaged one (magenta header, green and red signs) once its header is scrolled off; the
-  same holds for such a file in a directory's diff. j/k walk the hunks of both sections in order; `^d`/`^u` scroll.
+  highlighted and failing exactly as alone. The staged section's header, its `+`/`-` signs and, unhighlighted, its
+  changed lines' text are yellow; highlighted, its changed lines keep their syntax colours on the `DiffAdd` and
+  `DiffDelete` backgrounds mixed a quarter of the way to yellow. So it reads apart from the unstaged one (magenta
+  header, green and red) once its header is scrolled off; the same holds for such a file in a directory's diff.
+  j/k walk the hunks of both sections in order; `^d`/`^u` scroll.
   While rows are below the view, the pane's bottom border shows U+25BC (a down triangle), centred; this holds
   for every diff, a directory's and a refusal's too.
 - Hunk and line staging, in the focused diff pane: `space` stages the selected hunk of the unstaged section,
