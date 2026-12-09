@@ -48,6 +48,7 @@ const COMMIT_STOPPED: &str = "the commit thread stopped without saying how git c
 const COMMIT_RUNNING: &str = "a commit is running - quit once it finishes";
 const PUSH_STOPPED: &str = "the push thread stopped without saying how git push went";
 const PUSH_RUNNING: &str = "a push is running - quit once it finishes";
+const CHANGES_STOPPED: &str = "the thread reading the commit's files stopped without listing them";
 
 pub struct App {
     pub(crate) repo: Repo,
@@ -93,6 +94,14 @@ pub struct App {
     pub(crate) lsp: Result<Vec<LspClient>, String>,
     /// Whether the terminal pane takes a share of the screen and a place in the Tab ring.
     pub(crate) terminal_shown: bool,
+    pub(crate) lists: Lists,
+}
+
+/// Whether the Files and Log lists show a read yet: the first is made on the refresh worker after the first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lists {
+    Unread,
+    Read,
 }
 
 pub(crate) struct QuitPrompt {
@@ -263,17 +272,55 @@ pub(crate) struct LogList {
 /// A commit's files, against its first parent.
 pub(crate) struct CommitFiles {
     pub(crate) commit: Commit,
-    /// The files, or why they could not be read.
-    pub(crate) changes: Result<Changes, String>,
+    pub(crate) changes: Listing,
     pub(crate) list: FileList,
 }
 
+/// An open commit's files: being read on a thread of their own, or read, or why they could not be.
+pub(crate) enum Listing {
+    Reading(Receiver<Result<Changes, String>>),
+    Read(Result<Changes, String>),
+}
+
 impl CommitFiles {
-    /// The files listed; none when they could not be read.
+    /// The files listed; none while being read or when they could not be.
     pub(crate) fn entries(&self) -> &[Entry] {
-        self.changes
-            .as_ref()
-            .map_or(&[], |changes| changes.files.as_slice())
+        match &self.changes {
+            Listing::Read(Ok(changes)) => &changes.files,
+            Listing::Reading(_) | Listing::Read(Err(_)) => &[],
+        }
+    }
+
+    /// Takes the files once read, selecting the first; whether they were read just now.
+    fn poll(&mut self) -> bool {
+        let Listing::Reading(reading) = &self.changes else {
+            return false;
+        };
+        let changes = match reading.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(changes) => changes,
+            Err(TryRecvError::Disconnected) => Err(CHANGES_STOPPED.to_owned()),
+        };
+        self.show(changes);
+        true
+    }
+
+    /// Takes the files, waiting for them to be read; whether they were being read.
+    fn settle(&mut self) -> bool {
+        let Listing::Reading(reading) = &self.changes else {
+            return false;
+        };
+        let changes = reading
+            .recv()
+            .unwrap_or_else(|_| Err(CHANGES_STOPPED.to_owned()));
+        self.show(changes);
+        true
+    }
+
+    fn show(&mut self, changes: Result<Changes, String>) {
+        self.changes = Listing::Read(changes);
+        let first = (!self.entries().is_empty()).then_some(0);
+        self.list.state.select(first);
     }
 
     pub(crate) fn rows(&self, view: View) -> Vec<Row> {
@@ -294,7 +341,9 @@ impl CommitFiles {
 
     /// The selected row's diff to read; `None` when no row is selected.
     fn diff_job(&self, view: View) -> Option<DiffJob> {
-        let changes = self.changes.as_ref().ok()?;
+        let Listing::Read(Ok(changes)) = &self.changes else {
+            return None;
+        };
         let (base, commit) = (changes.base.clone(), self.commit.id.clone());
         Some(match self.selected_row(view)?.node {
             Node::Dir { path, .. } => DiffJob::CommitDir {
@@ -515,7 +564,6 @@ impl App {
         server: Server,
         shell_command: CommandBuilder,
     ) -> rootcause::Result<Self> {
-        let status = repo.status()?;
         let diff_load = DiffLoader::spawn(repo.clone())?;
         let refresh_load = RefreshLoader::spawn(repo.clone())?;
         let paint_load = PaintLoader::spawn(repo.clone())?;
@@ -555,16 +603,19 @@ impl App {
             shell_size,
             lsp: Ok(Vec::new()),
             terminal_shown: false,
+            lists: Lists::Unread,
         };
-        app.apply_status(status);
-        let log = app.log_job().run(&app.repo);
-        app.apply_log(log);
-        app.load_diff();
+        let log = app.log_job();
+        app.refresh_load.load(RefreshJob {
+            log: Some(log),
+            index: IndexWrite::Skip,
+        });
         Ok(app)
     }
 
     /// Draws and handles keys until the user quits, redrawing after any event, whenever the shell writes and
-    /// whenever nvim's LSP clients change.
+    /// whenever nvim's LSP clients change. nvim is left running on a quit for `quit_nvim`, so the caller can restore
+    /// the terminal before waiting on it.
     /// Events are polled on this thread: a background stdin reader would steal keys from the nvim client that
     /// takes the terminal on `e`.
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> rootcause::Result<()> {
@@ -586,18 +637,22 @@ impl App {
                 let exited = self.tick(Instant::now());
                 let diff = self.poll_diff();
                 let paint = self.poll_paint();
+                let changes = self.poll_changes();
                 let commit = self.poll_commit();
                 let push = self.poll_push();
                 let refresh = self.poll_refresh();
                 let warm = self.warm_lsp();
+                let failed = self.report_nvim_failure();
                 let lsp = self.update_lsp();
                 if exited
                     || diff
                     || paint
+                    || changes
                     || commit
                     || push
                     || refresh
                     || warm
+                    || failed
                     || lsp
                     || self.shell.as_ref().is_ok_and(Shell::take_output)
                 {
@@ -621,10 +676,16 @@ impl App {
             self.poll_commit();
             self.poll_push();
             self.poll_refresh();
+            self.poll_changes();
             self.poll_diff();
             self.poll_paint();
             self.draw(terminal)?;
         }
+    }
+
+    /// Stops nvim, discarding unsaved changes, once `run` has returned from a quit the user answered.
+    pub fn quit_nvim(&mut self) {
+        self.server.quit();
     }
 
     /// Renders a frame and writes what changed to the terminal.
@@ -658,6 +719,8 @@ impl App {
             self.answer_force(key);
             return Flow::Continue;
         }
+        // A key typed ahead of an open commit's files acts on them, as it would had they been read at once.
+        self.settle_changes();
         // Recorded only here, as a key bound for the shell may be part of a password.
         tracing::Span::current().record("key", tracing::field::display(key.code));
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -784,7 +847,7 @@ impl App {
     /// Once nvim has started, asks it to load the changed files that start their LSP clients, those with an
     /// unstaged change first. Returns whether that failed, which shows in the message line.
     pub(crate) fn warm_lsp(&mut self) -> bool {
-        if !self.server.wants_warming() {
+        if self.lists == Lists::Unread || !self.server.wants_warming() {
             return false;
         }
         let (unstaged, staged) = self
@@ -804,6 +867,16 @@ impl App {
             "LSP warm-up failed: {}",
             report.format_current_context()
         ));
+        true
+    }
+
+    /// Shows why nvim failed to start in the message line, once per nvim, rather than only on the next `e`.
+    /// Returns whether it did.
+    fn report_nvim_failure(&mut self) -> bool {
+        let Some(failure) = self.server.unreported_startup_failure() else {
+            return false;
+        };
+        self.notify(failure);
         true
     }
 
@@ -865,18 +938,15 @@ impl App {
         }
     }
 
-    /// Stops nvim and quits when `buffers`, nvim's unsaved ones, is empty and `error` is none. Otherwise opens (or
-    /// refreshes) the quit prompt, showing `error` from the step that led here, or why `buffers` is unknown.
+    /// Quits when `buffers`, nvim's unsaved ones, is empty and `error` is none. Otherwise opens (or refreshes) the
+    /// quit prompt, showing `error` from the step that led here, or why `buffers` is unknown.
     pub(crate) fn quit(
         &mut self,
         buffers: rootcause::Result<Vec<PathBuf>>,
         error: Option<String>,
     ) -> Flow {
         let (buffers, error) = match buffers {
-            Ok(buffers) if buffers.is_empty() && error.is_none() => {
-                self.server.quit();
-                return Flow::Quit;
-            }
+            Ok(buffers) if buffers.is_empty() && error.is_none() => return Flow::Quit,
             Ok(buffers) => (buffers, error),
             Err(report) => (
                 Vec::new(),
@@ -893,10 +963,7 @@ impl App {
                 let error = self.server.write_all().err();
                 Flow::TryQuit(error.map(|report| report.format_current_context().to_string()))
             }
-            KeyCode::Char('d') => {
-                self.server.quit();
-                Flow::Quit
-            }
+            KeyCode::Char('d') => Flow::Quit,
             KeyCode::Char('r') => {
                 self.quit_prompt = None;
                 Flow::Switch(None)
@@ -1141,10 +1208,10 @@ impl App {
         self.files.switch_view(self.view, &self.status.files);
         if let Some(files) = &mut self.log.files {
             // Note: the fields are borrowed apart because `entries()` would borrow all of `files`.
-            let entries = files
-                .changes
-                .as_ref()
-                .map_or(&[][..], |changes| &changes.files);
+            let entries = match &files.changes {
+                Listing::Read(Ok(changes)) => &changes.files[..],
+                Listing::Reading(_) | Listing::Read(Err(_)) => &[],
+            };
             files.list.switch_view(self.view, entries);
         }
         self.view = self.view.other();
@@ -1190,22 +1257,35 @@ impl App {
         let Some(commit) = commit else {
             return;
         };
-        let changes = self
-            .repo
-            .changes(&commit.id)
-            .map_err(|report| report.format_current_context().to_string());
-        let empty = changes
-            .as_ref()
-            .map_or(true, |changes| changes.files.is_empty());
+        let repo = self.repo.clone();
+        let read = commit.clone();
+        let changes = match Self::spawn_worker("changes", move || repo.changes(&read)) {
+            Ok(reading) => Listing::Reading(reading),
+            Err(error) => Listing::Read(Err(format!("spawning the commit's file reader: {error}"))),
+        };
         self.log.files = Some(CommitFiles {
             commit,
             changes,
-            list: FileList {
-                state: ListState::default().with_selected((!empty).then_some(0)),
-                ..FileList::default()
-            },
+            list: FileList::default(),
         });
         self.reload_diff();
+    }
+
+    /// Shows the open commit's files once read; whether they were, so need drawing.
+    pub(crate) fn poll_changes(&mut self) -> bool {
+        let read = self.log.files.as_mut().is_some_and(CommitFiles::poll);
+        if read && self.focus == Focus::Log {
+            self.reload_diff();
+        }
+        read
+    }
+
+    /// Shows the open commit's files, waiting for them to be read.
+    fn settle_changes(&mut self) {
+        let read = self.log.files.as_mut().is_some_and(CommitFiles::settle);
+        if read && self.focus == Focus::Log {
+            self.reload_diff();
+        }
     }
 
     /// Closes the open commit back to the log.
@@ -1349,6 +1429,7 @@ impl App {
 
     /// Shows the pending diff, waiting for it, for keys that act on its hunks; the diff it replaced, if any.
     pub(crate) fn settle_diff(&mut self) -> Option<Diff> {
+        self.settle_changes();
         self.diff_load.settle().map(|diff| self.show_diff(diff))
     }
 
@@ -1649,6 +1730,7 @@ impl App {
     /// the last status stays on screen and the status line says why.
     #[tracing::instrument(skip_all)]
     fn show_refresh(&mut self, refreshed: Refreshed) {
+        self.lists = Lists::Read;
         self.apply_log(refreshed.log);
         let before = self.selected_key();
         match refreshed.status {
@@ -3398,10 +3480,16 @@ mod tests {
         );
     }
 
-    /// An app whose nvim has started and holds `path` with the unsaved contents `line`.
+    /// An app whose nvim has been readied for a UI, as a switch leaves it, and holds `path` with the unsaved contents
+    /// `line`.
     fn editing(repo: &TempRepo, path: &str, line: &str) -> App {
         let mut app = repo.app();
         app.server.wait_started(Duration::from_secs(10)).unwrap();
+        let mut preparing = app.server.prepare_attach(None).unwrap();
+        app.server
+            .poll_attach(&mut preparing, Duration::from_secs(30))
+            .expect("nvim answered within 30s")
+            .unwrap();
         let edit = "local path, line = ...
             vim.cmd.edit(vim.fn.fnameescape(path))
             vim.api.nvim_buf_set_lines(0, 0, -1, false, { line })";
@@ -3439,7 +3527,6 @@ mod tests {
 
         let saved = std::fs::read_to_string(repo.path().join("f.txt")).unwrap();
         assert_eq!((flow, saved.as_str()), (Flow::Quit, "edited\n"));
-        assert_eq!(app.server.pid(), None);
     }
 
     #[test]
@@ -3453,7 +3540,19 @@ mod tests {
 
         let kept = std::fs::read_to_string(repo.path().join("f.txt")).unwrap();
         assert_eq!((flow, kept.as_str()), (Flow::Quit, "one\n"));
-        assert_eq!(app.server.pid(), None);
+    }
+
+    #[test]
+    fn a_quit_leaves_nvim_running_until_quit_nvim_so_the_terminal_is_restored_first() {
+        let repo = TempRepo::new();
+        let mut app = editing(&repo, "f.txt", "edited");
+        press(&mut app, KeyCode::Char('q'));
+
+        let flow = press(&mut app, KeyCode::Char('d'));
+        let running = app.server.pid().is_some();
+        app.quit_nvim();
+
+        assert_eq!((flow, running, app.server.pid()), (Flow::Quit, true, None));
     }
 
     #[test]
@@ -4201,6 +4300,18 @@ mod tests {
         }
 
         assert!(!app.update_lsp());
+    }
+
+    #[test]
+    fn nvim_is_not_warmed_before_the_first_status_is_shown() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        let mut app = repo.app_before_first_read();
+        app.server.wait_started(Duration::from_secs(10)).unwrap();
+
+        let warmed = app.warm_lsp();
+
+        assert_eq!((warmed, app.server.wants_warming()), (false, true));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use ratatui::{
 
 use super::{sanitise, status_view::LeftList};
 use crate::{
-    app::App,
+    app::{App, Listing, Lists},
     git::log::{Commit, Owner, Reach, Ref, RefKind},
 };
 
@@ -22,6 +22,7 @@ impl App {
         self.log.height = usize::from(Block::bordered().inner(area).height);
         let selected = self.log.state.selected();
         let (items, row) = match &self.log.history {
+            _ if self.lists == Lists::Unread => (Vec::new(), None),
             Err(message) => (error_items(message), selected),
             Ok(history) if history.commits().is_empty() => (
                 vec![ListItem::new(Line::styled(
@@ -49,7 +50,11 @@ impl App {
                 (items.collect(), row)
             }
         };
-        let list = self.left_list(LeftList::Log, " Log ".to_owned(), items);
+        let title = match self.lists {
+            Lists::Unread => " Log (loading) ",
+            Lists::Read => " Log ",
+        };
+        let list = self.left_list(LeftList::Log, title.to_owned(), items);
         // `self.log.state` selects by commit, which the marks put on a later row, so it is drawn through a copy
         // selecting by row. Its offset is only ever set here, so it holds rows.
         let mut state = ListState::default()
@@ -65,14 +70,19 @@ impl App {
         let Some(files) = &self.log.files else {
             return;
         };
+        let loading = match files.changes {
+            Listing::Reading(_) => " (loading)",
+            Listing::Read(_) => "",
+        };
         let title = format!(
-            " {} {} ",
+            " {} {}{loading} ",
             files.commit.short,
             sanitise(files.commit.subject.as_bytes())
         );
         let items = match &files.changes {
-            Err(message) => error_items(message),
-            Ok(changes) => files
+            Listing::Reading(_) => Vec::new(),
+            Listing::Read(Err(message)) => error_items(message),
+            Listing::Read(Ok(changes)) => files
                 .rows(self.view)
                 .iter()
                 .filter_map(|row| row.commit_item(&changes.files))

@@ -97,13 +97,19 @@ impl TempRepo {
             .with_optional_locks(None)
     }
 
-    /// An app on this repository, with an nvim server that loads no config, its first diff read.
+    /// An app on this repository, with an nvim server that loads no config, its first status, log and diff read.
     pub fn app(&self) -> App {
-        let server = Server::start(self.path(), Config::Clean).unwrap();
-        // `cat` rather than a shell: no prompt or rc files, so screens are the same everywhere.
-        let mut app = App::new(self.repo(), server, CommandBuilder::new("cat")).unwrap();
+        let mut app = self.app_before_first_read();
+        app.settle_refresh();
         app.settle_diff();
         app
+    }
+
+    /// `app` as `App::new` returns it, before the status and log it asked for are shown.
+    pub fn app_before_first_read(&self) -> App {
+        let server = Server::start(self.path(), Config::Clean).unwrap();
+        // `cat` rather than a shell: no prompt or rc files, so screens are the same everywhere.
+        App::new(self.repo(), server, CommandBuilder::new("cat")).unwrap()
     }
 
     pub fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {

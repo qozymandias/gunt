@@ -154,15 +154,19 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   wait. A cancelled request still runs in nvim later; the next `e` supersedes its edit, and its set-up
   (`<leader>gg`) is not then mistaken for the user's mapping.
 - Quitting gunt first asks the server for modified buffers. If any exist, gunt lists them and offers: return
-  to nvim, write all, or discard and quit. Only then is the server stopped. A server that never finished
-  starting has had no `e`, so it holds no edits and is stopped without asking. The question has no deadline,
+  to nvim, write all, or discard and quit. Only then is the server stopped, after gunt has restored the
+  terminal, so the screen is the user's again while nvim exits. A server never readied for an `e` holds no
+  edits and is stopped without asking, even while busy with startup or warm-up. The question has no deadline,
   as for `e`: past a quarter of a second the status line says `nvim is busy - waiting to quit, Esc cancels`,
   and Esc or Ctrl-c opens the prompt with `nvim is still busy - its unsaved buffers are unknown`.
 - On panic or a signal (but SIGINT, which gunt ignores once its TUI is up) the server exits without that
   check; unsaved edits are then recoverable only through the user's swap files.
 - If the server dies unexpectedly, gunt restarts it on the next `e` and shows `nvim restarted - LSP cold`.
   Never a silent restart.
-- Startup checks `nvim --version` is at least 0.11 and fails with a clear message otherwise.
+- nvim missing from PATH ends gunt with `gunt needs nvim 0.11 or newer, and found none on PATH`. The version
+  is checked over RPC (`nvim_get_api_info`) before gunt's Lua loads, not with a separate `nvim --version`;
+  an older nvim, like any failed startup, shows `nvim failed to start: <why>` in the status line as soon as
+  it fails (`gunt needs nvim 0.11 or newer, found <x.y>`), and again on each `e`.
 
 **LSP status**
 - The right end of the status line shows each language server client of the server, ordered by client id and
@@ -305,8 +309,10 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   (renames `old -> new`); directory rows are uncoloured. Esc puts the Files list back and returns to the log
   with the commit still selected. The files and diffs compare the commit with its first parent (a merge shows
   what it brought into the branch); a root commit compares with the empty tree, whose id comes from
-  `git hash-object -t tree /dev/null` so SHA-256 repos work. Files:
-  `git diff-tree -r -z -M --name-status <parent> <commit>`. A file's diff:
+  `git hash-object -t tree /dev/null` so SHA-256 repos work. The parent comes from the log's own `%P`, so
+  Enter runs no `rev-list`. Files: `git diff-tree -r -z -M --name-status <parent> <commit>`, read on a
+  worker thread (traced as `changes`): until it answers the title ends `(loading)`, the list is empty, and
+  keys typed meanwhile act once it lands. A file's diff:
   `git diff -M <parent> <commit> -- <paths>` with the same format-pinning flags as the other diffs
   (`DIFF_FLAGS`: no colour, external or textconv drivers, short submodules, fixed context), both paths for a
   rename and the selected file's section picked out as `FileDiff::parse_rename` does (a pathspec also matches
@@ -457,7 +463,10 @@ has unsaved changes. Buffer -> disk mapping uses nvim's own line diff (`vim.text
   collapsed ancestors. Selecting a file for gunt's own reasons (the return from nvim) expands its collapsed
   ancestors first.
 - Refresh: the status (and, for a full refresh, the log) is read on a worker thread named `refresh`, so keys
-  never wait on it. Until it answers, both lists stay as they were and keys act on them; the answer is
+  never wait on it. The first read at startup goes there too, so gunt draws before git answers: until it
+  lands the Files list and the log are empty and titled `Files (loading)` and `Log (loading)`, LSP warm-up
+  waits for it, and a failing read shows in the status line rather than ending gunt. Until it answers, both
+  lists stay as they were and keys act on them; the answer is
   applied to the selection and focus as they are when it lands. Refreshes asked for meanwhile merge into
   one: the log is read if any asked for it, and the index's stat data is saved if any asked to save it.
   After 250ms the status line says `refreshing...` (below a message and `committing...`). `space`, in the
@@ -786,7 +795,7 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
 - 2026-12-04, refresh off the main thread: a trace showed keys frozen for 1.5-6.8s while status and log were
   read on the main thread (`r`, the return from nvim, staging). Reads now run on a worker; `space` waits for
   a pending one, as staging decides on the status. The startup read stays on the main thread, as there is
-  nothing to show before it.
+  nothing to show before it. (Superseded 2026-12-09.)
 - 2026-12-08, push: `P` pushes the current branch, setting an upstream (the only remote, else `origin`) where
   there is none; a non-fast-forward rejection asks y/n to force with lease; git and ssh never prompt. All three
   chosen by the user. Force is offered only for `non-fast-forward`, never for `fetch first`.
@@ -796,6 +805,12 @@ fn git_stdout(args: &[&str]) -> rootcause::Result<Vec<u8>> {
   230-300ms under load, paid on the key thread by `space` (`git add`, `git apply`) and `P` (`symbolic-ref`),
   and once per blob by highlighting. Untracked files' diffs stay one `git diff --no-index` each: git diffs one
   pair of paths per `--no-index` call, and diffing in gunt would lose git's binary detection and attributes.
+- 2026-12-09, startup, Enter and quit latency, from traces: the first status and log read moved to the refresh
+  worker, so gunt draws first (lists say `(loading)`); `discover` checks git's version beside `rev-parse`;
+  nvim's version comes over RPC rather than from `nvim --version`; the log reads what is merged and pushed
+  beside the commits; Enter on a commit takes the parent from the log and reads its files on a worker; quit
+  asks nvim for unsaved buffers only once a UI was readied, and stops nvim after restoring the terminal.
+  nvim still starts after `discover`, as it runs in the repository's root.
 
 ## Open Questions
 

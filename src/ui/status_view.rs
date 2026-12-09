@@ -12,7 +12,7 @@ use ratatui::{
 
 use super::{Outline, sanitise};
 use crate::{
-    app::{App, Focus, Pane},
+    app::{App, Focus, Lists, Pane},
     git::status::{Change, Entry, File},
     tree::{Fold, Node, Row},
 };
@@ -21,7 +21,10 @@ impl App {
     #[tracing::instrument(skip_all)]
     pub(super) fn render_files(&mut self, frame: &mut Frame, area: Rect) {
         let files = &self.status.files;
-        let title = format!(" Files ({}) ", files.len());
+        let title = match self.lists {
+            Lists::Unread => " Files (loading) ".to_owned(),
+            Lists::Read => format!(" Files ({}) ", files.len()),
+        };
         let items = self
             .rows()
             .iter()

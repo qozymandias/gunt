@@ -33,7 +33,7 @@ fn main() -> ExitCode {
             .and_then(|mut app| {
                 let result = run_fullscreen(&mut app);
                 ratatui::restore();
-                result
+                result.map(|()| app.quit_nvim())
             });
         if let Some(trace) = trace {
             eprintln!("gunt: trace written to {}", trace.finish().display());

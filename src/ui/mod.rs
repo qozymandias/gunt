@@ -222,6 +222,50 @@ mod tests {
     }
 
     #[test]
+    fn the_lists_say_they_are_loading_until_the_first_read_is_shown() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        repo.commit_all();
+        repo.write("f.txt", "y\n");
+        let mut app = repo.app_before_first_read();
+        let shown = |screen: String| {
+            [
+                "Files (loading)",
+                "Log (loading)",
+                "Files (1)",
+                "no commits yet",
+            ]
+            .map(|text| screen.contains(text))
+        };
+
+        let before = shown(draw(&mut app, 120, 17).backend().to_string());
+        app.settle_refresh();
+        let after = shown(draw(&mut app, 120, 17).backend().to_string());
+
+        assert_eq!(
+            [before, after],
+            [[true, true, false, false], [false, false, true, false]]
+        );
+    }
+
+    #[test]
+    fn an_opened_commits_files_say_they_are_loading_until_read() {
+        let repo = TempRepo::new();
+        repo.write("f.txt", "x\n");
+        repo.commit_all();
+        let mut app = repo.app();
+        app.focus = Focus::Log;
+        let shown = |screen: String| ["test (loading)", "f.txt"].map(|text| screen.contains(text));
+
+        app.handle(KeyEvent::from(KeyCode::Enter));
+        let before = shown(draw(&mut app, 200, 17).backend().to_string());
+        app.settle_diff();
+        let after = shown(draw(&mut app, 200, 17).backend().to_string());
+
+        assert_eq!([before, after], [[true, false], [false, true]]);
+    }
+
+    #[test]
     fn a_hunk_header_shows_the_function_context_git_found() {
         let repo = TempRepo::new();
         let body = (1..=9).map(|n| format!("    {n}\n")).collect::<String>();

@@ -574,6 +574,7 @@ mod tests {
     use super::*;
     use crate::{
         diff_load::{DiffJob, DiffLoader},
+        git::log::History,
         nvim::{Config, Server},
         test_support::{TempRepo, traced},
     };
@@ -663,14 +664,15 @@ mod tests {
         repo.write("a.lua", "return 2\n");
         repo.commit_all();
         repo.write("a.lua", "-- c\n");
-        let commit = String::from_utf8(repo.git(["rev-parse", "HEAD"])).unwrap();
-        let changes = repo.repo().changes(commit.trim_end()).unwrap();
+        let history = History::read(&repo.repo(), 1).unwrap();
+        let commit = &history.commits()[0];
+        let changes = repo.repo().changes(commit).unwrap();
         let mut server = started(&repo);
         let diff = diff(
             &repo,
             DiffJob::Commit {
                 base: changes.base,
-                commit: commit.trim_end().to_owned(),
+                commit: commit.id.clone(),
                 entry: changes.files[0].clone(),
             },
         );

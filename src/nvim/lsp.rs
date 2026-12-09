@@ -69,17 +69,17 @@ impl Task {
 }
 
 /// A Lua table with string keys, as nvim sends it.
-struct Table<'a>(&'a [(Value, Value)]);
+pub(super) struct Table<'a>(&'a [(Value, Value)]);
 
 impl<'a> Table<'a> {
-    fn read(value: &'a Value) -> rootcause::Result<Self> {
+    pub(super) fn read(value: &'a Value) -> rootcause::Result<Self> {
         match value {
             Value::Map(entries) => Ok(Self(entries)),
             other => bail!("expected a Lua table, got {other}"),
         }
     }
 
-    fn get(&self, key: &str) -> Option<&'a Value> {
+    pub(super) fn get(&self, key: &str) -> Option<&'a Value> {
         self.0
             .iter()
             .find(|(name, _)| name.as_str() == Some(key))
@@ -95,7 +95,7 @@ impl<'a> Table<'a> {
             .transpose()
     }
 
-    fn integer<T: TryFrom<u64>>(&self, key: &str) -> rootcause::Result<Option<T>> {
+    pub(super) fn integer<T: TryFrom<u64>>(&self, key: &str) -> rootcause::Result<Option<T>> {
         self.get(key)
             .map(|value| {
                 value

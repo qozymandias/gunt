@@ -28,6 +28,7 @@ mod highlight;
 mod lsp;
 
 pub use highlight::{Code, Enclosing, Highlight, Parsed, Rgb, Span, Style, Theme};
+use lsp::Table;
 pub use lsp::{ClientState, LspClient, Task};
 
 const MINIMUM: Version = Version(0, 11);
@@ -192,6 +193,8 @@ struct Session {
     set_up: bool,
     /// Whether `warm` has been asked of this nvim.
     warmed: bool,
+    /// Whether a failed startup has been handed out by `unreported_startup_failure`.
+    failure_reported: bool,
     lsp: watch::Receiver<LspReport>,
 }
 
@@ -270,15 +273,6 @@ impl Server {
     /// Spawns nvim in `root` and returns without waiting for its startup, which `wait_started` waits for.
     #[tracing::instrument(skip_all)]
     pub fn start(root: &Path, config: Config) -> rootcause::Result<Self> {
-        let version = match std::process::Command::new("nvim").arg("--version").output() {
-            Err(err) if err.kind() == ErrorKind::NotFound => bail!(
-                "gunt needs nvim {}.{} or newer, and found none on PATH",
-                MINIMUM.0,
-                MINIMUM.1
-            ),
-            output => output.context("running nvim --version")?,
-        };
-        Self::check_version(&version.stdout)?;
         // One worker, so RPC traffic and startup progress while the UI thread blocks on the terminal.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -378,8 +372,9 @@ impl Server {
     /// Starts asking for `modified_buffers`. Unlike other requests it has no deadline, as nvim answers only once
     /// its main loop is free; `poll_modified_buffers` waits on it.
     pub fn ask_modified_buffers(&mut self) -> Asking {
-        // Nothing can be edited before startup finishes, and an nvim that has exited holds nothing.
-        let nvim = (self.started() && self.alive())
+        // Nothing can be edited before a UI is readied to attach, and an nvim that has exited holds nothing.
+        let set_up = self.session.as_ref().is_some_and(|session| session.set_up);
+        let nvim = (set_up && self.alive())
             .then(|| self.session.as_ref().map(|session| session.nvim.clone()))
             .flatten();
         let ask = async move {
@@ -550,6 +545,20 @@ impl Server {
         self.started() && self.session.as_ref().is_some_and(|session| !session.warmed)
     }
 
+    /// Why this nvim failed to start, on the first call after it has; `None` on every other.
+    pub fn unreported_startup_failure(&mut self) -> Option<String> {
+        let session = self
+            .session
+            .as_mut()
+            .filter(|session| !session.failure_reported)?;
+        let Some(Err(message)) = session.startup.wait(&self.runtime, Duration::ZERO) else {
+            return None;
+        };
+        let failure = format!("nvim failed to start: {message}");
+        session.failure_reported = true;
+        Some(failure)
+    }
+
     /// Asks nvim to load, unlisted and unshown, the first file of each filetype among `paths` that loads cleanly,
     /// so their LSP clients start before any `e`. nvim loads them after answering. Asked once per nvim, even when
     /// the request fails, so a failure is not retried on every frame.
@@ -605,9 +614,26 @@ impl Server {
             other => bail!("nvim listed paths as {other}"),
         }
     }
+}
 
-    fn check_version(output: &[u8]) -> rootcause::Result<()> {
-        Version::parse(output, "NVIM v")?.require("nvim", MINIMUM)
+impl Version {
+    /// nvim's version from its `nvim_get_api_info` answer, `[channel, {version = {major, minor, ...}, ...}]`.
+    fn from_api_info(info: &[Value]) -> rootcause::Result<Self> {
+        let metadata = Table::read(
+            info.get(1)
+                .ok_or_else(|| report!("nvim's API info has no metadata"))?,
+        )?;
+        let version = Table::read(
+            metadata
+                .get("version")
+                .ok_or_else(|| report!("nvim's API info has no version"))?,
+        )?;
+        let part = |name| {
+            version
+                .integer::<u32>(name)?
+                .ok_or_else(|| report!("nvim's version has no {name}"))
+        };
+        Ok(Self(part("major")?, part("minor")?))
     }
 }
 
@@ -673,23 +699,24 @@ impl Session {
             "local chan = ...; require('gunt').watch_lsp(chan); require('gunt').watch_stalls(chan); \
              require('gunt').notify_entered(chan)"
         };
-        let (nvim, io, child) = runtime
-            .block_on(new_child_cmd(&mut command, events))
-            .context("spawning nvim")?;
+        let (nvim, io, child) = match runtime.block_on(new_child_cmd(&mut command, events)) {
+            Err(err) if err.kind() == ErrorKind::NotFound => bail!(
+                "gunt needs nvim {}.{} or newer, and found none on PATH",
+                MINIMUM.0,
+                MINIMUM.1
+            ),
+            spawned => spawned.context("spawning nvim")?,
+        };
         let startup = runtime.spawn({
             let nvim = nvim.clone();
             async move {
+                let info = nvim.get_api_info().await.map_err(|err| report!("{err}"))?;
+                Version::from_api_info(&info)?.require("nvim", MINIMUM)?;
                 let load = "package.loaded.gunt = assert(loadstring(..., '=gunt.lua'))()";
                 nvim.exec_lua(load, vec![GUNT_LUA.into()])
                     .await
                     .map_err(|err| report!("loading gunt.lua: {err}"))?;
-                let channel = nvim
-                    .get_api_info()
-                    .await
-                    .map_err(|err| report!("{err}"))?
-                    .into_iter()
-                    .next()
-                    .unwrap_or(Value::Nil);
+                let channel = info.into_iter().next().unwrap_or(Value::Nil);
                 nvim.exec_lua(watch, vec![channel])
                     .await
                     .map_err(|err| report!("{err}"))?;
@@ -704,6 +731,7 @@ impl Session {
             startup: Startup::Running(startup),
             set_up: false,
             warmed: false,
+            failure_reported: false,
             lsp,
         })
     }
@@ -1436,6 +1464,7 @@ mod tests {
     fn asking_a_busy_nvim_for_unsaved_buffers_waits_past_the_request_timeout_without_blocking() {
         let dir = TempDir::new();
         let mut server = started_server(dir.path());
+        prepare(&mut server, None).unwrap();
         let busy = (REQUEST_TIMEOUT + Duration::from_secs(1)).as_millis();
         server
             .lua(
@@ -1449,6 +1478,27 @@ mod tests {
         let answer = server.poll_modified_buffers(&mut asking, Duration::from_secs(30));
 
         assert!(while_busy.is_none(), "{while_busy:?}");
+        assert_eq!(
+            answer.map(|buffers| buffers.map_err(|report| report.to_string())),
+            Some(Ok(Vec::new()))
+        );
+    }
+
+    #[test]
+    fn an_nvim_never_readied_for_a_ui_holds_no_unsaved_buffers_so_is_not_asked_while_busy() {
+        let dir = TempDir::new();
+        let mut server = started_server(dir.path());
+        server
+            .lua(
+                "vim.api.nvim_buf_set_lines(0, 0, 1, false, { 'changed' })
+                vim.schedule(function() vim.uv.sleep(5000) end)",
+                Vec::new(),
+            )
+            .unwrap();
+
+        let mut asking = server.ask_modified_buffers();
+        let answer = server.poll_modified_buffers(&mut asking, Duration::from_millis(500));
+
         assert_eq!(
             answer.map(|buffers| buffers.map_err(|report| report.to_string())),
             Some(Ok(Vec::new()))
@@ -1825,27 +1875,46 @@ mod tests {
         );
     }
 
+    fn api_info(major: u64, minor: u64) -> Vec<Value> {
+        let version = Value::Map(vec![
+            ("major".into(), major.into()),
+            ("minor".into(), minor.into()),
+            ("patch".into(), 4.into()),
+            ("prerelease".into(), true.into()),
+        ]);
+        vec![3.into(), Value::Map(vec![("version".into(), version)])]
+    }
+
     #[test]
     fn nvim_versions_from_0_11_are_supported() {
-        let supported = [
-            &b"NVIM v0.11.0\nBuild type: Release\n"[..],
-            b"NVIM v0.12.4\nBuild type: Release\nLuaJIT 2.1\n",
-            b"NVIM v0.12.0-dev-1234+gabcdef0\n",
-            b"NVIM v1.0.0\n",
-        ];
+        let supported = [api_info(0, 11), api_info(0, 12), api_info(1, 0)];
 
-        let checked = supported.map(Server::check_version);
+        let checked = supported.map(|info| {
+            Version::from_api_info(&info).and_then(|version| version.require("nvim", MINIMUM))
+        });
 
         assert!(checked.iter().all(Result::is_ok), "{checked:?}");
     }
 
     #[test]
     fn nvim_before_0_11_is_refused_by_name() {
-        let report = Server::check_version(b"NVIM v0.10.4\nBuild type: Release\n").unwrap_err();
+        let report = Version::from_api_info(&api_info(0, 10))
+            .and_then(|version| version.require("nvim", MINIMUM))
+            .unwrap_err();
 
         assert_eq!(
             report.format_current_context().to_string(),
             "gunt needs nvim 0.11 or newer, found 0.10"
+        );
+    }
+
+    #[test]
+    fn api_info_without_a_version_is_refused() {
+        let report = Version::from_api_info(&[3.into(), Value::Map(Vec::new())]).unwrap_err();
+
+        assert_eq!(
+            report.format_current_context().to_string(),
+            "nvim's API info has no version"
         );
     }
 }

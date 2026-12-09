@@ -718,7 +718,7 @@ mod tests {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     use super::*;
-    use crate::test_support::TempRepo;
+    use crate::{git::log::History, test_support::TempRepo};
 
     /// `count` lines reading `line 1` to `line <count>`, each newline-terminated.
     fn numbered(count: u32) -> Vec<String> {
@@ -757,13 +757,15 @@ mod tests {
         repo.write("d/e", "e\n");
         repo.commit_all();
         let git = repo.repo();
+        let history = History::read(&git, 1).unwrap();
 
-        let mut diffs = ["HEAD~1", "HEAD"]
-            .into_iter()
+        let mut diffs = history
+            .commits()
+            .iter()
             .flat_map(|commit| {
                 let changes = git.changes(commit).unwrap();
                 let diffs = changes.files.iter().map(|entry| {
-                    let diff = git.commit_diff(&changes.base, commit, entry).unwrap();
+                    let diff = git.commit_diff(&changes.base, &commit.id, entry).unwrap();
                     let lines = diff.hunks().iter().flat_map(Hunk::lines).map(|line| {
                         let kind = match line.kind {
                             LineKind::Context => '=',

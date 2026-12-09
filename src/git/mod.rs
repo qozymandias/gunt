@@ -10,6 +10,7 @@ use std::{
 };
 
 use rootcause::prelude::*;
+use tracing::{Dispatch, dispatcher};
 
 use crate::version::Version;
 
@@ -31,26 +32,29 @@ pub struct Repo {
 
 impl Repo {
     /// The repository containing `path`; fails with `not a git repository: <path>` outside one, or when the
-    /// installed git is older than gunt supports.
+    /// installed git is older than gunt supports. The version check runs alongside the lookup, and its failure
+    /// is the one reported.
     #[tracing::instrument(skip_all)]
     pub fn discover(path: &Path) -> rootcause::Result<Self> {
-        Version::check_git(&Command::new("git").arg("version").run(&[0])?)?;
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(path)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .context("spawning git")?;
-        if !output.status.success() {
-            return Err(report!("not a git repository: {}", path.display())
-                .attach(
-                    String::from_utf8_lossy(&output.stderr)
-                        .trim_end()
-                        .to_owned(),
-                )
-                .into_dynamic());
-        }
-        let root = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        let trace = dispatcher::get_default(Dispatch::clone);
+        let (version, toplevel) = std::thread::scope(|scope| {
+            let version = scope.spawn(|| {
+                dispatcher::with_default(&trace, || Command::new("git").arg("version").run(&[0]))
+            });
+            let toplevel = Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(["rev-parse", "--show-toplevel"])
+                .run(&[0]);
+            (version.join(), toplevel)
+        });
+        Version::check_git(&version.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?)?;
+        let toplevel = toplevel.map_err(|report| {
+            report!("not a git repository: {}", path.display())
+                .attach(report.format_current_context().to_string())
+                .into_dynamic()
+        })?;
+        let root = toplevel.strip_suffix(b"\n").unwrap_or(&toplevel);
         Ok(Self {
             root: PathBuf::from(OsStr::from_bytes(root)),
             optional_locks: std::env::var_os("GIT_OPTIONAL_LOCKS"),
@@ -348,7 +352,7 @@ impl CommandExt for Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TempDir, TempRepo};
+    use crate::test_support::{TempDir, TempRepo, traced};
 
     #[test]
     fn discover_outside_a_repo_names_the_path() {
@@ -368,6 +372,21 @@ mod tests {
         let found = Repo::discover(&repo.path().join("dir with space")).unwrap();
 
         assert_eq!(found.root(), repo.path());
+    }
+
+    #[test]
+    fn discovering_a_repository_traces_both_its_git_runs() {
+        let repo = TempRepo::new();
+
+        let written = traced(|| {
+            Repo::discover(repo.path()).unwrap();
+        });
+
+        assert!(
+            written.contains(r#""subcommand":"version""#)
+                && written.contains(r#""subcommand":"rev-parse""#),
+            "{written}"
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::{
 };
 
 use rootcause::prelude::*;
+use tracing::{Dispatch, dispatcher};
 
 use super::{
     CommandExt, Repo,
@@ -161,6 +162,7 @@ impl History {
     }
 
     /// The first `pages` pages of `head`'s history, as `Repo::head` read it, with `refs` as `Repo::refs` read them.
+    /// What is merged and pushed is read alongside the commits.
     #[tracing::instrument(name = "history_read", skip_all)]
     pub fn read_at(
         repo: &Repo,
@@ -168,20 +170,34 @@ impl History {
         refs: Refs,
         pages: usize,
     ) -> rootcause::Result<Self> {
-        let ancestry = match head.as_deref() {
-            Some(head) => Ancestry::read(repo, head, &refs)?,
-            None => Ancestry::default(),
-        };
-        let mut history = Self {
-            complete: head.is_none(),
+        let count = pages * PAGE;
+        let trace = dispatcher::get_default(Dispatch::clone);
+        let (ancestry, loaded) = std::thread::scope(|scope| {
+            let ancestry = scope.spawn(|| {
+                dispatcher::with_default(&trace, || match head.as_deref() {
+                    Some(head) => Ancestry::read(repo, head, &refs),
+                    None => Ok(Ancestry::default()),
+                })
+            });
+            let loaded = head
+                .as_deref()
+                .map_or_else(|| Ok(Vec::new()), |head| repo.log(head, 0, count))
+                .and_then(|commits| {
+                    let ownership = Ownership::read(repo, &refs, &commits)?;
+                    Ok((commits, ownership))
+                });
+            (ancestry.join(), loaded)
+        });
+        let ancestry = ancestry.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        let (commits, ownership) = loaded?;
+        Ok(Self {
+            complete: head.is_none() || commits.len() < count,
             head,
             refs,
             ancestry,
-            ownership: Ownership::default(),
-            commits: Vec::new(),
-        };
-        history.load(repo, pages * PAGE)?;
-        Ok(history)
+            ownership,
+            commits,
+        })
     }
 
     /// Reads the next page, unless nothing is left. When refs moved since the history was read, every page is read
@@ -461,32 +477,22 @@ impl Ancestry {
 }
 
 impl Repo {
-    /// The files the commit with the full id `commit` changed, renames paired.
+    /// The files `commit` changed against its first parent, renames paired.
     #[tracing::instrument(skip_all)]
-    pub fn changes(&self, commit: &str) -> rootcause::Result<Changes> {
-        let base = match self.first_parent(commit)? {
-            Some(parent) => parent,
+    pub fn changes(&self, commit: &Commit) -> rootcause::Result<Changes> {
+        let base = match commit.parents.first() {
+            Some(parent) => parent.clone(),
             None => self.empty_tree()?,
         };
         let output = self
             .git()
             .args(["diff-tree", "-r", "-z", "--raw", "--find-renames"])
-            .args([&base, commit])
+            .args([&base, &commit.id])
             .run(&[0])?;
         Ok(Changes {
             files: Entry::parse_raw(&output)?,
             base,
         })
-    }
-
-    /// `None` for a root commit.
-    fn first_parent(&self, commit: &str) -> rootcause::Result<Option<String>> {
-        let output = self
-            .git()
-            .args(["rev-list", "--parents", "-n", "1", commit])
-            .run(&[0])?;
-        let ids = String::from_utf8(output).context("reading a commit's parents")?;
-        Ok(ids.split_whitespace().nth(1).map(str::to_owned))
     }
 
     /// Asked of git rather than hard-coded, as it differs between SHA-1 and SHA-256 repositories.
@@ -725,7 +731,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::test_support::TempRepo;
+    use crate::test_support::{TempRepo, traced};
 
     fn ids_and_subjects(history: &History) -> String {
         history
@@ -873,6 +879,34 @@ mod tests {
             "+refs/heads/*:refs/remotes/origin/*",
         ]);
         repo
+    }
+
+    #[test]
+    fn what_is_merged_and_pushed_is_read_beside_the_log() {
+        let repo = with_origin();
+        repo.git(["commit", "-q", "--allow-empty", "-m", "m1"]);
+        repo.git(["branch", "-m", "main"]);
+        repo.git(["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        track(&repo, "main");
+        let git = repo.repo();
+
+        let written = traced(|| {
+            History::read(&git, 1).unwrap();
+        });
+
+        let threads = |subcommand: &str| {
+            let started = format!(r#""args":{{"subcommand":"{subcommand}"}}"#);
+            written
+                .lines()
+                .filter(|line| line.contains(&started) && line.contains(r#""ph":"B""#))
+                .filter_map(|line| line.split(r#""tid":"#).nth(1)?.split(',').next())
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(
+            threads("rev-list").difference(&threads("log")).count(),
+            1,
+            "{written}"
+        );
     }
 
     #[test]
@@ -1314,12 +1348,17 @@ mod tests {
         repo.write("main", "m\n");
         repo.commit_all();
         repo.git(["merge", "-q", "--no-edit", "side"]);
-        let ids = String::from_utf8(repo.git(["rev-list", "--first-parent", "HEAD"])).unwrap();
         let git = repo.repo();
+        let history = History::read(&git, 1).unwrap();
+        let first_parents =
+            String::from_utf8(repo.git(["rev-list", "--first-parent", "HEAD"])).unwrap();
 
-        let (actual, expected) = ids
+        let (actual, expected) = first_parents
             .lines()
-            .map(|id| (listed(&git.changes(id).unwrap()), shown(&repo, id)))
+            .map(|id| {
+                let commit = &history.commits()[history.position(id).unwrap()];
+                (listed(&git.changes(commit).unwrap()), shown(&repo, id))
+            })
             .unzip::<_, _, Vec<_>, Vec<_>>();
 
         assert_eq!((actual.len(), actual), (4, expected));
@@ -1337,7 +1376,10 @@ mod tests {
         repo.git(["add", "f"]);
         repo.git(["commit", "-q", "-m", "sub"]);
 
-        let changes = repo.repo().changes("HEAD").unwrap();
+        let git = repo.repo();
+        let history = History::read(&git, 1).unwrap();
+
+        let changes = git.changes(&history.commits()[0]).unwrap();
 
         let objects = changes
             .files
@@ -1356,11 +1398,14 @@ mod tests {
     fn a_missing_commit_has_no_changes() {
         let repo = TempRepo::new();
         repo.commit_all();
+        let missing = Commit {
+            id: "1111111111111111111111111111111111111111".to_owned(),
+            short: "1111111".to_owned(),
+            subject: String::new(),
+            parents: Vec::new(),
+            refs: Vec::new(),
+        };
 
-        assert!(
-            repo.repo()
-                .changes("1111111111111111111111111111111111111111")
-                .is_err()
-        );
+        assert!(repo.repo().changes(&missing).is_err());
     }
 }
